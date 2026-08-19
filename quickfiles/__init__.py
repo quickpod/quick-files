@@ -29,7 +29,7 @@ only that) on failure.
 
 from __future__ import annotations
 
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 
 
 class QuickFilesError(Exception):
