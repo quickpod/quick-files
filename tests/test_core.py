@@ -1,0 +1,394 @@
+"""Core tests for quickfiles (GUI-free modules only)."""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from quickfiles import fileops, guiconfig, places
+
+
+class TestHumanSize(unittest.TestCase):
+    def test_bytes(self):
+        self.assertEqual(fileops.human_size(0), "0 B")
+        self.assertEqual(fileops.human_size(1023), "1023 B")
+
+    def test_units(self):
+        self.assertEqual(fileops.human_size(1536), "1.5 KB")
+        self.assertEqual(fileops.human_size(10 * 1024 * 1024), "10 MB")
+        self.assertEqual(fileops.human_size(3 * 1024 ** 3), "3.0 GB")
+
+    def test_none(self):
+        self.assertEqual(fileops.human_size(None), "")
+
+
+class TestUniqueName(unittest.TestCase):
+    def test_no_collision(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(fileops.unique_name(d, "a.txt"),
+                             os.path.join(d, "a.txt"))
+
+    def test_collision_numbering(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "a.txt"), "w").close()
+            self.assertEqual(fileops.unique_name(d, "a.txt"),
+                             os.path.join(d, "a (2).txt"))
+            open(os.path.join(d, "a (2).txt"), "w").close()
+            self.assertEqual(fileops.unique_name(d, "a.txt"),
+                             os.path.join(d, "a (3).txt"))
+
+    def test_tar_gz(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "x.tar.gz"), "w").close()
+            self.assertEqual(fileops.unique_name(d, "x.tar.gz"),
+                             os.path.join(d, "x (2).tar.gz"))
+
+
+class TestTrash(unittest.TestCase):
+    def test_manual_trash_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_DATA_HOME"] = d
+            victim = os.path.join(d, "doomed.txt")
+            with open(victim, "w") as f:
+                f.write("bye")
+            old_which = fileops.shutil.which
+            fileops.shutil.which = lambda *_: None      # force the manual path
+            try:
+                fileops.trash([victim])
+            finally:
+                fileops.shutil.which = old_which
+                os.environ.pop("XDG_DATA_HOME")
+            self.assertFalse(os.path.exists(victim))
+            tfiles = os.path.join(d, "Trash", "files")
+            tinfo = os.path.join(d, "Trash", "info")
+            self.assertEqual(os.listdir(tfiles), ["doomed.txt"])
+            info = open(os.path.join(tinfo, "doomed.txt.trashinfo")).read()
+            self.assertIn("[Trash Info]", info)
+            self.assertIn("Path=", info)
+            self.assertIn("DeletionDate=", info)
+
+    def test_missing_raises(self):
+        with self.assertRaises(fileops.QuickFilesError):
+            fileops.trash(["/no/such/file/anywhere"])
+
+
+class TestPlanTransfer(unittest.TestCase):
+    def test_into_itself_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "sub")
+            os.makedirs(sub)
+            with self.assertRaises(fileops.QuickFilesError):
+                fileops.plan_transfer([sub], sub)
+
+    def test_collision_renamed(self):
+        with tempfile.TemporaryDirectory() as d:
+            src_dir = os.path.join(d, "src"); os.makedirs(src_dir)
+            src = os.path.join(src_dir, "f.txt")
+            open(src, "w").close()
+            open(os.path.join(d, "f.txt"), "w").close()
+            pairs = fileops.plan_transfer([src], d)
+            self.assertEqual(pairs, [(src, os.path.join(d, "f (2).txt"))])
+
+
+class TestTypeDescription(unittest.TestCase):
+    def test_folder(self):
+        self.assertEqual(fileops.type_description(tempfile.gettempdir()), "Folder")
+
+    def test_mime(self):
+        self.assertEqual(fileops.type_description("/x/a.png", "image/png"),
+                         "PNG image")
+        self.assertEqual(fileops.type_description("/x/a.txt", "text/plain"), "Text")
+
+    def test_ext_fallback(self):
+        self.assertEqual(fileops.type_description("/x/a.xyz"), "XYZ file")
+
+
+class TestGuiConfig(unittest.TestCase):
+    def test_roundtrip_preserves_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_CONFIG_HOME"] = d
+            try:
+                cfg = guiconfig.load()
+                cfg["view_mode"] = "icons"
+                cfg["future_key"] = {"kept": True}
+                guiconfig.save(cfg)
+                again = guiconfig.load()
+                self.assertEqual(again["view_mode"], "icons")
+                self.assertEqual(again["future_key"], {"kept": True})
+            finally:
+                os.environ.pop("XDG_CONFIG_HOME")
+
+
+class TestPlaces(unittest.TestCase):
+    def test_home_always_present(self):
+        labels = [p.label for p in places.standard_places()]
+        self.assertIn("Home", labels)
+
+    def test_volumes_root(self):
+        vols = places.mounted_volumes()
+        self.assertTrue(any(v.path == "/" for v in vols))
+
+    def test_base_disk(self):
+        self.assertEqual(places.base_disk("sda3"), "sda")
+        self.assertEqual(places.base_disk("nvme0n1p2"), "nvme0n1")
+        self.assertEqual(places.base_disk("mmcblk0p1"), "mmcblk0")
+        self.assertEqual(places.base_disk("vdb1"), "vdb")
+
+    def test_volume_kinds(self):
+        for v in places.mounted_volumes():
+            self.assertIn(v.kind, ("device", "usb"))
+
+
+class TestArchives(unittest.TestCase):
+    def test_zip_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "proj")
+            os.makedirs(os.path.join(sub, "inner"))
+            with open(os.path.join(sub, "a.txt"), "w") as f:
+                f.write("hello")
+            open(os.path.join(sub, "inner", "b.txt"), "w").close()
+            z = fileops.compress_zip([sub], d)
+            self.assertTrue(z.endswith("proj.zip"))
+            self.assertTrue(fileops.is_archive(z))
+            out = fileops.extract_archive(z, d, into_subdir=True)
+            self.assertEqual(os.path.basename(out), "proj (2)")
+            self.assertTrue(os.path.isfile(
+                os.path.join(out, "proj", "a.txt")))
+
+    def test_stem(self):
+        self.assertEqual(fileops.archive_stem("/x/photos.tar.gz"), "photos")
+        self.assertEqual(fileops.archive_stem("/x/a.zip"), "a")
+
+    def test_multi_zip_named_after_dest(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "Stuff")
+            os.makedirs(dest)
+            f1, f2 = os.path.join(d, "1.txt"), os.path.join(d, "2.txt")
+            open(f1, "w").close()
+            open(f2, "w").close()
+            z = fileops.compress_zip([f1, f2], dest)
+            self.assertEqual(os.path.basename(z), "Stuff.zip")
+
+
+class TestShortcut(unittest.TestCase):
+    def test_naming(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "report.txt")
+            open(target, "w").close()
+            link = fileops.make_shortcut(target, d)
+            self.assertEqual(os.path.basename(link), "report - Shortcut.txt")
+            self.assertTrue(os.path.islink(link))
+            link2 = fileops.make_shortcut(target, d)
+            self.assertEqual(os.path.basename(link2),
+                             "report - Shortcut (2).txt")
+
+
+class TestTrashRestore(unittest.TestCase):
+    def test_find_and_restore(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_DATA_HOME"] = d
+            victim = os.path.join(d, "cat.txt")
+            with open(victim, "w") as f:
+                f.write("meow")
+            old_which = fileops.shutil.which
+            fileops.shutil.which = lambda *_: None
+            try:
+                fileops.trash([victim])
+                hit = fileops.find_trashed(victim)
+                self.assertIsNotNone(hit)
+                back = fileops.restore_trashed(hit[0])
+            finally:
+                fileops.shutil.which = old_which
+                os.environ.pop("XDG_DATA_HOME")
+            self.assertEqual(back, victim)
+            self.assertEqual(open(victim).read(), "meow")
+
+    def test_empty_trash(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_DATA_HOME"] = d
+            victim = os.path.join(d, "gone.txt")
+            open(victim, "w").close()
+            old_which = fileops.shutil.which
+            fileops.shutil.which = lambda *_: None
+            try:
+                fileops.trash([victim])
+                n = fileops.empty_trash()
+            finally:
+                fileops.shutil.which = old_which
+                os.environ.pop("XDG_DATA_HOME")
+            self.assertEqual(n, 1)
+            self.assertEqual(
+                os.listdir(os.path.join(d, "Trash", "files")), [])
+            self.assertEqual(
+                os.listdir(os.path.join(d, "Trash", "info")), [])
+
+
+class TestSearch(unittest.TestCase):
+    def test_finds_nested_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "sub", "deeper"))
+            open(os.path.join(d, "sub", "deeper", "Report-Final.txt"),
+                 "w").close()
+            open(os.path.join(d, "other.txt"), "w").close()
+            hits = list(fileops.search_iter(d, "report"))
+            self.assertEqual(len(hits), 1)
+            self.assertTrue(hits[0].endswith("Report-Final.txt"))
+
+    def test_skips_hidden_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, ".git"))
+            open(os.path.join(d, ".git", "match.txt"), "w").close()
+            self.assertEqual(list(fileops.search_iter(d, "match")), [])
+            self.assertEqual(len(list(fileops.search_iter(
+                d, "match", include_hidden=True))), 1)
+
+
+class TestBatchRename(unittest.TestCase):
+    def test_extensions_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "x.jpg")
+            b = os.path.join(d, "y.png")
+            open(a, "w").close()
+            open(b, "w").close()
+            plan = fileops.plan_batch_rename([a, b], "Holiday")
+            self.assertEqual([os.path.basename(n) for _o, n in plan],
+                             ["Holiday (1).jpg", "Holiday (2).png"])
+
+    def test_single_keeps_plain_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "x.jpg")
+            open(a, "w").close()
+            plan = fileops.plan_batch_rename([a], "Beach")
+            self.assertEqual([os.path.basename(n) for _o, n in plan],
+                             ["Beach.jpg"])
+
+    def test_slash_refused(self):
+        with self.assertRaises(fileops.QuickFilesError):
+            fileops.plan_batch_rename(["/x/a.txt"], "a/b")
+
+
+class TestNetmounts(unittest.TestCase):
+    def test_parse_proc_mounts(self):
+        from quickfiles import netmounts
+        text = ("//nas.local/media /home/u/Network/nas.local/media cifs rw 0 0\n"
+                "/dev/sda1 / ext4 rw 0 0\n"
+                "//1.2.3.4/backup /mnt/backup smb3 rw 0 0\n")
+        ms = netmounts.parse_proc_mounts(text)
+        self.assertEqual(len(ms), 2)
+        self.assertEqual(ms[0].label, "media on nas.local")
+        self.assertEqual(ms[0].url, "smb://nas.local/media")
+        self.assertEqual(ms[1].via, "cifs")
+
+    def test_parse_gvfs_entry(self):
+        from quickfiles import netmounts
+        self.assertEqual(netmounts.parse_gvfs_entry(
+            "smb-share:server=nas,share=media"), ("nas", "media"))
+        self.assertIsNone(netmounts.parse_gvfs_entry("mtp:host=phone"))
+
+    def test_credentials_roundtrip(self):
+        from quickfiles import netmounts
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_CONFIG_HOME"] = d
+            try:
+                netmounts.save_credentials("nas", "media", "bob", "s3cret",
+                                           "WORKGROUP")
+                p = netmounts.cred_path("nas", "media")
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+                cred = netmounts.load_credentials("nas", "media")
+                self.assertEqual(cred, {"username": "bob",
+                                        "password": "s3cret",
+                                        "domain": "WORKGROUP"})
+                netmounts.forget_credentials("nas", "media")
+                self.assertFalse(os.path.exists(p))
+            finally:
+                os.environ.pop("XDG_CONFIG_HOME")
+
+
+class TestSearchIndex(unittest.TestCase):
+    def test_build_query_staleness(self):
+        from quickfiles import searchindex
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_CACHE_HOME"] = os.path.join(d, "cache")
+            try:
+                root = os.path.join(d, "files")
+                os.makedirs(os.path.join(root, "docs", ".hiddendir"))
+                open(os.path.join(root, "docs", "Annual-Report.pdf"),
+                     "w").close()
+                open(os.path.join(root, "docs", ".secret.txt"), "w").close()
+                n = searchindex.build([root])
+                self.assertEqual(n, 2)              # docs dir + the pdf
+                self.assertFalse(searchindex.is_stale())
+                self.assertTrue(searchindex.covers(
+                    os.path.join(root, "docs")))
+                self.assertFalse(searchindex.covers("/etc"))
+                hits = searchindex.query("report", root)
+                self.assertEqual(len(hits), 1)
+                self.assertTrue(hits[0].endswith("Annual-Report.pdf"))
+                # verify=True drops entries deleted after the build
+                os.unlink(hits[0])
+                self.assertEqual(searchindex.query("report", root), [])
+            finally:
+                os.environ.pop("XDG_CACHE_HOME")
+
+    def test_like_wildcards_escaped(self):
+        from quickfiles import searchindex
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XDG_CACHE_HOME"] = os.path.join(d, "cache")
+            try:
+                root = os.path.join(d, "files")
+                os.makedirs(root)
+                open(os.path.join(root, "100%.txt"), "w").close()
+                open(os.path.join(root, "plain.txt"), "w").close()
+                searchindex.build([root])
+                hits = searchindex.query("0%", root)
+                self.assertEqual(len(hits), 1)
+                self.assertTrue(hits[0].endswith("100%.txt"))
+            finally:
+                os.environ.pop("XDG_CACHE_HOME")
+
+
+class TestSystemPath(unittest.TestCase):
+    def test_home_is_not_system(self):
+        self.assertFalse(fileops.is_system_path(
+            os.path.expanduser("~/Documents/x.txt")))
+
+    def test_etc_is_system(self):
+        self.assertTrue(fileops.is_system_path("/etc/hosts"))
+        self.assertTrue(fileops.is_system_path("/usr/bin/python3"))
+
+    def test_media_is_not_system(self):
+        self.assertFalse(fileops.is_system_path("/media/usb/photo.jpg"))
+        self.assertFalse(fileops.is_system_path("/tmp/scratch.txt"))
+
+
+class TestApps(unittest.TestCase):
+    def test_build_command_field_codes(self):
+        from quickfiles import apps
+        app = apps.DesktopApp("x.desktop", "X", "editor --new %F", "",
+                              frozenset(), False)
+        cmd = apps.build_command(app, ["/a b.txt", "/c.txt"])
+        self.assertEqual(cmd, ["editor", "--new", "/a b.txt", "/c.txt"])
+
+    def test_build_command_appends_when_no_code(self):
+        from quickfiles import apps
+        app = apps.DesktopApp("x.desktop", "X", "viewer", "",
+                              frozenset(), False)
+        self.assertEqual(apps.build_command(app, ["/f.png"]),
+                         ["viewer", "/f.png"])
+
+    def test_parse_desktop(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.desktop")
+            with open(p, "w") as f:
+                f.write("[Desktop Entry]\nType=Application\nName=Demo\n"
+                        "Name[de]=Demo DE\nExec=demo %f\n"
+                        "MimeType=text/plain;\n[Extra]\nName=Nope\n")
+            from quickfiles import apps
+            e = apps._parse_desktop(p)
+            self.assertEqual(e["Name"], "Demo")
+            self.assertEqual(e["MimeType"], "text/plain;")
+
+
+if __name__ == "__main__":
+    unittest.main()

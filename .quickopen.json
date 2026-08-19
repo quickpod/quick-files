@@ -1,0 +1,11 @@
+{
+  "slug": "quick-files",
+  "name": "Quick Files",
+  "tagline": "The Quick OS file manager: Explorer-style views, thumbnails and drag-and-drop, in neutral grays.",
+  "categorySlug": "file-managers",
+  "license": "Apache-2.0",
+  "description": "A from-scratch file manager benchmarked against Windows File Explorer, feature for feature: tabs, Details / List / Tiles / Icons views with live image and video thumbnails, breadcrumbs with chevron menus, a folder tree, indexed instant search, multi-level undo/redo, an Explorer-style conflict dialog, Open With, ZIP compress/extract, batch rename, trash with restore, SMB network drives with Map Network Drive and reconnect-at-startup, a preview pane, and the full Explorer shortcut set. The chrome stays neutral gray with palette-tinted glyphs that stay visible in light and dark themes.",
+  "aiStack": "Python (PyQt5)",
+  "platforms": ["linux"],
+  "buildEntry": "quick_files_app.py"
+}

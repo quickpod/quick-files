@@ -1,0 +1,3 @@
+# PyQt5 comes from apt (python3-pyqt5), declared in build-deb.sh SLUG_EXTRA_APT
+# together with ffmpegthumbnailer (video thumbnails) and libglib2.0-bin (gio
+# trash). Nothing to vendor: no pip deps.
