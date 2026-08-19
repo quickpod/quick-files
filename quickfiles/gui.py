@@ -189,6 +189,9 @@ class FsProxy(QSortFilterProxyModel):
         super().__init__(parent)
         self.fs = fsmodel
         self.folders_first = True
+        # The folder currently on screen. The name filter applies only to its
+        # direct children -- see filterAcceptsRow.
+        self.filter_root = ""
         self.setSourceModel(fsmodel)
         self.setSortCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
@@ -217,10 +220,29 @@ class FsProxy(QSortFilterProxyModel):
         return ln < rn
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:
-        if not self.filterRegExp().isEmpty():
-            idx = self.fs.index(row, 0, parent)
-            return self.filterRegExp().indexIn(self.fs.fileName(idx)) >= 0
-        return True
+        """Apply the name filter to the visible folder's children only.
+
+        A QFileSystemModel is a tree, and the proxy is asked about every row at
+        every level -- including the ancestors leading to the folder on screen.
+        Testing those against the filter removes the current folder itself
+        whenever its own name does not match, so the view's root index becomes
+        invalid and the pane goes blank. Clearing the box then leaves it blank,
+        because the view is still pointing at a root that no longer exists.
+
+        Ancestors and unrelated branches always pass; only the children of the
+        folder being displayed are filtered.
+        """
+        rx = self.filterRegExp()
+        if rx.isEmpty():
+            return True
+        if self.filter_root:
+            if not parent.isValid():
+                return True
+            parent_path = os.path.normpath(self.fs.filePath(parent))
+            if parent_path != os.path.normpath(self.filter_root):
+                return True
+        idx = self.fs.index(row, 0, parent)
+        return rx.indexIn(self.fs.fileName(idx)) >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -1829,6 +1851,7 @@ class MainWindow(QMainWindow):
         self.tabbar.setTabToolTip(i, path)
 
         src = self.fsmodel.setRootPath(path)
+        self.proxy.filter_root = path
         idx = self.proxy.mapFromSource(src)
         for v in (self.details, self.listv, self.tiles, self.icons):
             v.setRootIndex(idx)
@@ -2056,8 +2079,27 @@ class MainWindow(QMainWindow):
         self._view().viewport().update()
 
     def _filter_changed(self, text: str):
+        self.proxy.filter_root = self._td().get("path", "")
         self.proxy.setFilterFixedString(text)
+        # Filtering re-maps the proxy, so the root index the views hold can go
+        # stale -- re-anchor them or the pane shows nothing once the box is
+        # cleared.
+        self._reanchor_views()
         self._update_status()
+
+    def _reanchor_views(self):
+        path = self._td().get("path", "")
+        if not path:
+            return
+        idx = self.proxy.mapFromSource(self.fsmodel.index(path))
+        if not idx.isValid():
+            return
+        for v in (self.details, self.listv, self.tiles, self.icons):
+            try:
+                if v.rootIndex() != idx:
+                    v.setRootIndex(idx)
+            except RuntimeError:
+                pass
 
     def _toggle_hidden(self, checked: bool):
         self.cfg["show_hidden"] = bool(checked)
