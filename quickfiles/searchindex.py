@@ -152,3 +152,43 @@ def query(term: str, under: str, limit: int = 5000,
     if verify:
         paths = [p for p in paths if os.path.lexists(p)]
     return paths
+
+
+def group_by_folder(paths: list[str], root: str) -> list[tuple]:
+    """Group result *paths* under their containing folder, for a results tree.
+
+    Returns ``[(label, folder_abspath, [(name, abspath, is_dir), ...]), ...]``.
+    Folders are ordered shallowest-first then alphabetically, so the tree reads
+    top-down like the filesystem does; entries within a folder sort by name.
+    ``label`` is the folder's path relative to *root* -- the root itself is
+    labelled with its own basename rather than ``"."``, which tells a user
+    nothing about where the hit lives.
+
+    Kept here rather than in the GUI because it is the part worth testing: the
+    view that renders it is a QStandardItemModel with no logic of its own.
+    """
+    root = os.path.abspath(root).rstrip("/") or "/"
+    groups: dict[str, list[str]] = {}
+    for p in paths:
+        groups.setdefault(os.path.dirname(os.path.abspath(p)), []).append(p)
+
+    def label_for(folder: str) -> str:
+        rel = os.path.relpath(folder, root)
+        if rel == ".":
+            return os.path.basename(root) or root
+        return rel
+
+    def order(folder: str):
+        # the root's own hits always head the tree; below it, shallower first
+        rel = os.path.relpath(folder, root)
+        if rel == ".":
+            return (0, 0, "")
+        return (1, rel.count("/"), rel.casefold())
+
+    out = []
+    for folder in sorted(groups, key=order):
+        entries = []
+        for p in sorted(groups[folder], key=lambda q: os.path.basename(q).casefold()):
+            entries.append((os.path.basename(p), p, os.path.isdir(p)))
+        out.append((label_for(folder), folder, entries))
+    return out

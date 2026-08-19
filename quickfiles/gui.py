@@ -22,7 +22,12 @@ and as much of its feature surface as makes sense on Linux:
     all), multi-level undo/redo (Ctrl+Z / Ctrl+Y), drag & drop, inline F2
     rename that pre-selects the stem, batch rename, Open With, Compress to
     ZIP, Extract, Create shortcut, Copy as path, New-from-Templates, trash
-    with Restore and Empty Trash, recursive search (F3), properties.
+    with Restore and Empty Trash, properties.
+  * **Find** -- a toolbar Filter that narrows the current folder, and a
+    Search box beside it that walks subfolders and renders its hits *in the
+    main view*, grouped by the folder each one lives in. Search is served by
+    a background name index when one covers the folder, and by a live walk
+    otherwise.
   * **Panes** -- preview pane (Alt+P) for images, video stills and text.
 
 Appearance is deliberately **neutral**: quiet grays driven by the system
@@ -36,13 +41,15 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 from PyQt5.QtCore import (QDir, QEvent, QFileInfo, QItemSelectionModel,
                           QMimeData, QMimeDatabase, QModelIndex, QPoint,
                           QSize, QSortFilterProxyModel, Qt, QThread, QTimer,
                           QUrl, pyqtSignal)
 from PyQt5.QtGui import (QColor, QFont, QGuiApplication, QIcon, QImageReader,
-                         QKeySequence, QPalette, QPixmap)
+                         QKeySequence, QPalette, QPixmap, QStandardItem,
+                         QStandardItemModel)
 from PyQt5.QtWidgets import (QAbstractItemView, QAction, QActionGroup,
                              QApplication, QCheckBox, QDialog,
                              QDialogButtonBox, QFileSystemModel, QFormLayout,
@@ -937,142 +944,7 @@ class PreviewPane(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# recursive search dialog (F3 / Ctrl+Shift+F)
-# ---------------------------------------------------------------------------
-
-class SearchDialog(QDialog):
-    def __init__(self, win: "MainWindow", root: str):
-        super().__init__(win)
-        self.win = win
-        self.root = root
-        self.worker: SearchWorker | None = None
-        self.indexer: IndexWorker | None = None
-        self.setWindowTitle(f"Search — {os.path.basename(root) or '/'}")
-        self.resize(560, 460)
-        lay = QVBoxLayout(self)
-        row = QHBoxLayout()
-        self.query = QLineEdit(self)
-        self.query.setPlaceholderText("Name contains…  (searches subfolders)")
-        self.query.returnPressed.connect(self.start)
-        self.query.textChanged.connect(self._maybe_instant)
-        row.addWidget(self.query, 1)
-        go = QPushButton("&Search", self)
-        go.clicked.connect(self.start)
-        row.addWidget(go)
-        lay.addLayout(row)
-        opts = QHBoxLayout()
-        self.inc_hidden = QCheckBox("Include &hidden (live scan)", self)
-        opts.addWidget(self.inc_hidden)
-        opts.addStretch(1)
-        self.reindex_btn = QPushButton("Update &Index", self)
-        self.reindex_btn.clicked.connect(self._reindex)
-        opts.addWidget(self.reindex_btn)
-        lay.addLayout(opts)
-        self.results = QListWidget(self)
-        self.results.itemActivated.connect(self._open_location)
-        lay.addWidget(self.results, 1)
-        self.state = QLabel("", self)
-        lay.addWidget(self.state)
-        self._describe_index()
-        self.query.setFocus()
-
-    def _index_usable(self) -> bool:
-        return (not self.inc_hidden.isChecked()
-                and searchindex.built_at() is not None
-                and searchindex.covers(self.root))
-
-    def _describe_index(self):
-        ts = searchindex.built_at()
-        if ts is None:
-            self.state.setText("No index yet — searches scan live.")
-        elif not searchindex.covers(self.root):
-            self.state.setText("This folder is outside the index — live scan.")
-        else:
-            mins = int((__import__("time").time() - ts) / 60)
-            age = f"{mins} min" if mins < 120 else f"{mins // 60} h"
-            self.state.setText(f"Index ready (updated {age} ago) — "
-                               "results are instant.")
-
-    def _maybe_instant(self, _text: str):
-        # index-backed searches are cheap enough to run on every keystroke
-        if self._index_usable():
-            self.start(live_fallback=False)
-
-    def start(self, live_fallback: bool = True):
-        self.stop()
-        self.results.clear()
-        q = self.query.text().strip()
-        if not q:
-            self._describe_index()
-            return
-        if self._index_usable():
-            hits = searchindex.query(q, self.root)
-            if hits or not live_fallback:
-                self._add_batch(hits)
-                self.state.setText(
-                    f"{len(hits)} result{'s' if len(hits) != 1 else ''}  (indexed)"
-                    + ("  — first 5000 shown" if len(hits) >= 5000 else
-                       ("  — press Enter for a live scan" if not hits else "")))
-                return
-            # nothing indexed under that name: files created since the last
-            # index build are invisible to it (hardware-box field find, 1.1.0)
-            # -- fall through to the live walker so fresh files still appear
-        self.state.setText("Searching…")
-        self.worker = SearchWorker(self.root, q,
-                                   self.inc_hidden.isChecked()
-                                   or bool(self.win.cfg.get("show_hidden")),
-                                   self)
-        self.worker.found.connect(self._add_batch)
-        self.worker.finished_search.connect(
-            lambda n: self.state.setText(
-                f"{n} result{'s' if n != 1 else ''}"
-                + ("  (first 5000 shown)" if n >= 5000 else "")))
-        self.worker.start()
-
-    def _reindex(self):
-        if self.indexer is not None:
-            return
-        self.reindex_btn.setEnabled(False)
-        self.state.setText("Updating index…")
-        self.indexer = IndexWorker(self)
-        self.indexer.built.connect(self._reindexed)
-        self.indexer.start()
-
-    def _reindexed(self, n: int):
-        self.indexer = None
-        self.reindex_btn.setEnabled(True)
-        self.state.setText(f"Index updated ({n:,} entries).")
-        if self.query.text().strip():
-            self.start()
-
-    def _add_batch(self, paths: list):
-        for p in paths:
-            it = QListWidgetItem(os.path.relpath(p, self.root))
-            it.setData(Qt.UserRole, p)
-            it.setToolTip(p)
-            self.results.addItem(it)
-
-    def _open_location(self, item: QListWidgetItem):
-        p = item.data(Qt.UserRole)
-        d = p if os.path.isdir(p) else os.path.dirname(p)
-        self.win.navigate(d, record=True)
-        if not os.path.isdir(p):
-            self.win.select_path(p)
-        self.win.activateWindow()
-
-    def stop(self):
-        if self.worker:
-            self.worker.stopped = True
-            self.worker.wait(1000)
-            self.worker = None
-
-    def closeEvent(self, ev):
-        self.stop()
-        super().closeEvent(ev)
-
-
-# ---------------------------------------------------------------------------
-# undo / redo
+# undo
 # ---------------------------------------------------------------------------
 
 class UndoStack:
@@ -1208,7 +1080,13 @@ class MainWindow(QMainWindow):
         self._archiver = None
         self._mounters: list = []
         self._bg_indexer = None
-        self._search_dlg = None
+        self._search_worker: SearchWorker | None = None
+        self._search_hits: list = []
+        self._search_root = ""
+        self._search_summary = ""
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(lambda: self._run_search(live=True))
         self._closed_tabs: list[str] = []
         self._tab_loading = False
         self.undo_stack = UndoStack(self)
@@ -1245,7 +1123,7 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(self)
         split.addWidget(self.side_split)
-        split.addWidget(self.stack)
+        split.addWidget(self.view_stack)
         split.addWidget(self.preview)
         split.setStretchFactor(1, 1)
         split.setSizes([int(self.cfg.get("sidebar_width", 180)), 800,
@@ -1412,6 +1290,19 @@ class MainWindow(QMainWindow):
         self.filter_edit.textChanged.connect(self._filter_changed)
         tb.addWidget(self.filter_edit)
 
+        # Search sits beside the filter and is always visible: the two answer
+        # different questions ("narrow what I'm looking at" vs "find it
+        # anywhere below here") and a user should not have to know which
+        # dialog to open to get the second one.
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setPlaceholderText("Search subfolders…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedWidth(190)
+        self.search_edit.textChanged.connect(self._search_changed)
+        self.search_edit.returnPressed.connect(lambda: self._run_search(live=True))
+        self.search_edit.installEventFilter(self)
+        tb.addWidget(self.search_edit)
+
     def _build_views(self):
         # Details ------------------------------------------------------------
         self.details = QTreeView(self)
@@ -1503,6 +1394,28 @@ class MainWindow(QMainWindow):
             v.customContextMenuRequested.connect(self._context_menu)
             v.selectionModel().selectionChanged.connect(self._selection_changed)
             v.viewport().installEventFilter(self)   # Ctrl+wheel, middle-click
+
+        # Search results ------------------------------------------------------
+        # Results render in the main view rather than a window of their own, so
+        # finding a file and working with it are the same place. The browse
+        # views stay bound to the QFileSystemModel proxy and cannot show hits
+        # from many folders at once, so results get their own view -- kept OUT
+        # of self.stack, because _view()/current_dir() read that stack's current
+        # widget and must keep answering about the folder being browsed.
+        self.results_view = QTreeView(self)
+        self.results_model = QStandardItemModel(self)
+        self.results_view.setModel(self.results_model)
+        self.results_view.setUniformRowHeights(True)
+        self.results_view.setAlternatingRowColors(True)
+        self.results_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.results_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.results_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.results_view.customContextMenuRequested.connect(self._results_menu)
+        self.results_view.activated.connect(self._activate_result)
+
+        self.view_stack = QStackedWidget(self)
+        self.view_stack.addWidget(self.stack)
+        self.view_stack.addWidget(self.results_view)
 
     def _build_sidebar(self):
         self.sidebar = QListWidget(self)
@@ -1717,6 +1630,7 @@ class MainWindow(QMainWindow):
         gom.addSeparator()
         gom.addAction("Edit &Path", self._edit_path, "Ctrl+L")
         gom.addAction("&Filter", self.filter_edit.setFocus, "Ctrl+F")
+        gom.addAction("&Search", self.focus_search, "Ctrl+Shift+F")
         gom.addSeparator()
         gom.addAction("Reopen Closed &Tab", self.reopen_tab, "Ctrl+Shift+T")
 
@@ -1835,6 +1749,12 @@ class MainWindow(QMainWindow):
         if not os.path.isdir(path):
             self.status.showMessage(f"Not a folder: {path}", 4000)
             return
+        if self.searching or self.search_edit.text():
+            # results belonged to the folder we are leaving
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+            self._exit_search()
         if not os.access(path, os.R_OK):
             self.status.showMessage(f"Permission denied: {path}", 4000)
             return
@@ -1965,6 +1885,12 @@ class MainWindow(QMainWindow):
             ring[-1].setFocus()
 
     def eventFilter(self, obj, ev):
+        if (obj is getattr(self, "search_edit", None)
+                and ev.type() == QEvent.KeyPress
+                and ev.key() == Qt.Key_Escape):
+            self.clear_search()
+            self._view().setFocus()
+            return True
         # NB: this filter is installed on path_edit during _build_toolbar,
         # BEFORE the views exist -- so every attribute below must be guarded
         # (the first events arrive mid-construction).
@@ -2009,7 +1935,9 @@ class MainWindow(QMainWindow):
             self.go_up()
             return
         if ev.key() == Qt.Key_Escape and not self._line_edit_focused():
-            if self.filter_edit.text():
+            if self.searching or self.search_edit.text():
+                self.clear_search()
+            elif self.filter_edit.text():
                 self.filter_edit.clear()
             else:
                 self._view().clearSelection()
@@ -2086,6 +2014,180 @@ class MainWindow(QMainWindow):
         # cleared.
         self._reanchor_views()
         self._update_status()
+
+    # ---- search (results render in the main view) --------------------------
+
+    @property
+    def searching(self) -> bool:
+        return self.view_stack.currentWidget() is self.results_view
+
+    def _search_changed(self, text: str):
+        text = text.strip()
+        if not text:
+            self._exit_search()
+            return
+        # An indexed lookup is a single LIKE scan, so it can keep up with
+        # typing; a live walk cannot, and firing one per keystroke on a large
+        # tree would spawn a scan the next keystroke immediately cancels.
+        if self._index_usable():
+            self._run_search(live=False)
+        else:
+            self._search_timer.start(400)
+
+    def _index_usable(self) -> bool:
+        root = self.current_dir()
+        return (not self.cfg.get("show_hidden")
+                and searchindex.built_at() is not None
+                and searchindex.covers(root))
+
+    def _run_search(self, live: bool = True):
+        self._stop_search()
+        term = self.search_edit.text().strip()
+        if not term:
+            self._exit_search()
+            return
+        root = self.current_dir()
+        self._search_root = root
+        if self._index_usable():
+            hits = searchindex.query(term, root)
+            if hits or not live:
+                self._show_results(hits, root, term, "indexed")
+                return
+            # Files created since the last index build are invisible to it, so
+            # an empty indexed result is not proof of absence -- fall through
+            # to the live walk rather than reporting "no matches".
+        self._show_results([], root, term, "scanning")
+        self._search_worker = SearchWorker(
+            root, term, bool(self.cfg.get("show_hidden")), self)
+        self._search_hits = []
+        self._search_worker.found.connect(self._search_batch)
+        self._search_worker.finished_search.connect(
+            lambda n, r=root, t=term: self._search_done(r, t))
+        self._search_worker.start()
+
+    def _search_done(self, root: str, term: str):
+        # drop the QThread reference; the search is over and a stale handle
+        # would have _stop_search flagging a thread that already finished
+        self._search_worker = None
+        self._show_results(self._search_hits, root, term, "scanned")
+
+    def _search_batch(self, paths: list):
+        self._search_hits.extend(paths)
+        # Progress on long walks, without re-grouping the tree on every batch.
+        self._search_summary = f"Searching… {len(self._search_hits)} so far"
+        self.status.showMessage(self._search_summary)
+
+    def _stop_search(self):
+        self._search_timer.stop()
+        w = self._search_worker
+        if w is not None:
+            w.stopped = True
+            self._search_worker = None
+
+    def _show_results(self, paths: list, root: str, term: str, how: str):
+        self.results_model.clear()
+        self.results_model.setHorizontalHeaderLabels(
+            ["Name", "Size", "Modified"])
+        groups = searchindex.group_by_folder(paths, root)
+        icons = QApplication.style()
+        folder_icon = icons.standardIcon(QStyle.SP_DirIcon)
+        file_icon = icons.standardIcon(QStyle.SP_FileIcon)
+        rootitem = self.results_model.invisibleRootItem()
+        for label, folder, entries in groups:
+            head = QStandardItem(folder_icon, label)
+            head.setData(folder, Qt.UserRole)
+            head.setEditable(False)
+            head.setToolTip(folder)
+            f = head.font()
+            f.setBold(True)
+            head.setFont(f)
+            rootitem.appendRow([head, QStandardItem(""), QStandardItem("")])
+            for name, path, is_dir in entries:
+                item = QStandardItem(folder_icon if is_dir else file_icon, name)
+                item.setData(path, Qt.UserRole)
+                item.setEditable(False)
+                item.setToolTip(path)
+                try:
+                    st = os.stat(path)
+                    size = "" if is_dir else fileops.human_size(st.st_size)
+                    when = time.strftime("%Y-%m-%d %H:%M",
+                                         time.localtime(st.st_mtime))
+                except OSError:
+                    size = when = ""
+                cells = [QStandardItem(size), QStandardItem(when)]
+                for c in cells:
+                    c.setEditable(False)
+                head.appendRow([item] + cells)
+        self.view_stack.setCurrentWidget(self.results_view)
+        self.results_view.expandAll()
+        self.results_view.setColumnWidth(0, 320)
+        n = len(paths)
+        if how == "scanning":
+            self._search_summary = f"Searching “{term}”…"
+            self.status.showMessage(self._search_summary)
+            return
+        where = os.path.basename(root.rstrip("/")) or root
+        note = {"indexed": "indexed", "scanned": "live scan"}.get(how, how)
+        if n:
+            self._search_summary = (
+                f"{n} result{'s' if n != 1 else ''} for “{term}” in {where}"
+                f"  ({note})" + ("  — first 5000 shown" if n >= 5000 else ""))
+        else:
+            self._search_summary = f"No matches for “{term}” in {where}  ({note})"
+        self.status.showMessage(self._search_summary)
+
+    def _exit_search(self):
+        """Back to browsing the folder, leaving the view exactly as it was."""
+        self._stop_search()
+        self.results_model.clear()
+        if self.view_stack.currentWidget() is not self.stack:
+            self.view_stack.setCurrentWidget(self.stack)
+        self._update_status()
+
+    def clear_search(self):
+        if self.search_edit.text():
+            self.search_edit.clear()      # triggers _search_changed -> exit
+        else:
+            self._exit_search()
+
+    def focus_search(self):
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _result_path(self, index) -> str:
+        return self.results_model.itemFromIndex(
+            index.sibling(index.row(), 0)).data(Qt.UserRole) or ""
+
+    def _activate_result(self, index):
+        path = self._result_path(index)
+        if not path:
+            return
+        if os.path.isdir(path):
+            self.search_edit.clear()
+            self.navigate(path, record=True)
+        else:
+            self._open_path(path)
+
+    def _results_menu(self, pos):
+        index = self.results_view.indexAt(pos)
+        if not index.isValid():
+            return
+        path = self._result_path(index)
+        if not path:
+            return
+        m = QMenu(self)
+        m.addAction("&Open", lambda: self._activate_result(index))
+        m.addAction("Open containing &folder", lambda: self._reveal_result(path))
+        m.addSeparator()
+        m.addAction("Copy &path", lambda: QApplication.clipboard().setText(path))
+        m.exec_(self.results_view.viewport().mapToGlobal(pos))
+
+    def _reveal_result(self, path: str):
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        self.search_edit.clear()
+        self.navigate(folder, record=True)
+        if not os.path.isdir(path):
+            self.select_path(path)
 
     def _reanchor_views(self):
         path = self._td().get("path", "")
@@ -2307,6 +2409,12 @@ class MainWindow(QMainWindow):
             self.preview.show_path(sel[0] if len(sel) == 1 else None)
 
     def _update_status(self, *_):
+        if self.searching:
+            # results are on screen, so folder counts would describe something
+            # the user cannot see -- and would overwrite the result summary
+            # whenever a browse-view signal happened to fire.
+            self.status.showMessage(self._search_summary)
+            return
         root = self._view().rootIndex()
         total = self.proxy.rowCount(root)
         sel = self.selected_paths()
@@ -2333,6 +2441,10 @@ class MainWindow(QMainWindow):
         else:
             subprocess.Popen(["xdg-open", path],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _open_path(self, path: str):
+        subprocess.Popen(["xdg-open", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def open_terminal(self, cwd: str | None = None):
         cwd = cwd or self.current_dir()
@@ -2823,10 +2935,7 @@ class MainWindow(QMainWindow):
         PropertiesDialog(paths, self).exec_()
 
     def open_search(self):
-        if self._search_dlg is not None:
-            self._search_dlg.close()
-        self._search_dlg = SearchDialog(self, self.current_dir())
-        self._search_dlg.show()
+        self.focus_search()
 
     def _index_if_stale(self):
         if self._bg_indexer is None and searchindex.is_stale():
@@ -3023,7 +3132,8 @@ class MainWindow(QMainWindow):
             ("Backspace", "Up"),
             ("Ctrl+L, Alt+D, F4", "Edit the path"),
             ("Ctrl+F / Ctrl+E", "Filter this folder"),
-            ("F3, Ctrl+Shift+F", "Search subfolders"),
+            ("F3, Ctrl+Shift+F", "Search subfolders (results in main view)"),
+            ("Esc", "Clear the search / filter"),
             ("Ctrl+1..4", "Details / List / Tiles / Icons"),
             ("Ctrl+Shift+1..4", "Extra large … small icons"),
             ("Ctrl+wheel", "Zoom through the view levels"),
@@ -3057,8 +3167,7 @@ class MainWindow(QMainWindow):
         guiconfig.save(self.cfg)
 
     def closeEvent(self, ev):
-        if self._search_dlg is not None:
-            self._search_dlg.close()
+        self._stop_search()
         self._save_cfg(window=[self.width(), self.height()])
         super().closeEvent(ev)
 
