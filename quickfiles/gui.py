@@ -3483,9 +3483,15 @@ class MainWindow(QMainWindow):
         if kind == "net":
             m = it.data(Qt.UserRole + 2)
             menu.addSeparator()
-            menu.addAction("&Disconnect", lambda: self.disconnect_drive(m))
-            saved = any(f"smb://{d['server']}/{d['share']}" == m.url
-                        for d in self.cfg.get("network_drives", []))
+            # An fstab share is the system's to manage, not ours: it remounts
+            # on the next access, and "Forget" would offer to delete
+            # credentials this app never stored.  Either would be a menu entry
+            # that lies about what it does.
+            if m.via != "fstab":
+                menu.addAction("&Disconnect", lambda: self.disconnect_drive(m))
+            saved = m.via != "fstab" and any(
+                f"smb://{d['server']}/{d['share']}" == m.url
+                for d in self.cfg.get("network_drives", []))
             if saved:
                 server, share = m.url[len("smb://"):].split("/", 1)
                 menu.addAction("&Forget This Drive",

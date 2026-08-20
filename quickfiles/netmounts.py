@@ -71,12 +71,52 @@ def parse_gvfs_entry(name: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def parse_fstab(text: str) -> list[NetMount]:
+    """SMB shares declared in fstab, whether or not they are mounted now.
+
+    A share set up with x-systemd.automount is absent from /proc/mounts until
+    something touches it, and systemd unmounts it again once its idle-timeout
+    expires.  Listing only live mounts therefore hid a permanently-configured
+    NAS from the sidebar -- and because it was hidden, nothing ever touched it
+    to bring it back.  It appeared only in the window in which it happened to
+    be busy, which reads as the share randomly vanishing.
+
+    Browsing the mount point is what triggers the automount, so these are
+    offered exactly like a live mount; the kernel connects on the first access.
+    """
+    out: list[NetMount] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in _SMB_FS:
+            continue
+        dev, mnt = parts[0], parts[1].replace("\\040", " ")
+        m = re.match(r"//+([^/]+)/(.+)", dev)
+        if not m:
+            continue
+        server, share = m.group(1), m.group(2).rstrip("/")
+        out.append(NetMount(f"{share} on {server}", mnt,
+                            f"smb://{server}/{share}", "fstab"))
+    return out
+
+
 def current_mounts() -> list[NetMount]:
-    """Every SMB mount visible right now (kernel + gvfs)."""
+    """Every SMB share we can offer: mounted now, or configured in fstab."""
     out: list[NetMount] = []
     try:
         with open("/proc/mounts", encoding="utf-8") as f:
             out.extend(parse_proc_mounts(f.read()))
+    except OSError:
+        pass
+    seen = {m.path for m in out}
+    try:
+        with open("/etc/fstab", encoding="utf-8") as f:
+            for m in parse_fstab(f.read()):
+                if m.path not in seen:        # a live mount already covers it
+                    seen.add(m.path)
+                    out.append(m)
     except OSError:
         pass
     gdir = _gvfs_dir()

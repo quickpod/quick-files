@@ -749,3 +749,55 @@ class TestFairGate(unittest.TestCase):
         gate = fileops.FairGate()
         self.assertTrue(gate.acquire(timeout=0))
         gate.release()
+
+
+class TestFstabNetworkShares(unittest.TestCase):
+    """A share configured in fstab must be offered even when not mounted.
+
+    x-systemd.automount keeps it out of /proc/mounts until something touches
+    it, and unmounts it again after the idle timeout -- so listing only live
+    mounts made a permanently-configured NAS appear and disappear, and while
+    hidden there was no way to click it to bring it back.
+    """
+
+    FSTAB = """
+# a comment
+UUID=1810-D6CA /boot/efi vfat defaults 0 2
+//192.168.1.243/D  /mnt/nas-d  cifs  credentials=/etc/samba/credentials/nas-243,uid=1000,_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600  0  0
+//fileserver/Public  /mnt/pub  smb3  guest  0  0
+/dev/nvme0n1p4 /storage ntfs3 defaults 0 0
+"""
+
+    def test_finds_cifs_and_smb3_entries(self):
+        from quickfiles import netmounts
+        got = netmounts.parse_fstab(self.FSTAB)
+        self.assertEqual([m.path for m in got], ["/mnt/nas-d", "/mnt/pub"])
+        self.assertEqual(got[0].label, "D on 192.168.1.243")
+        self.assertEqual(got[0].url, "smb://192.168.1.243/D")
+        self.assertEqual(got[0].via, "fstab")
+
+    def test_ignores_comments_and_non_smb_lines(self):
+        from quickfiles import netmounts
+        got = netmounts.parse_fstab(self.FSTAB)
+        self.assertNotIn("/storage", [m.path for m in got])
+        self.assertNotIn("/boot/efi", [m.path for m in got])
+
+    def test_blank_and_malformed_lines_are_skipped(self):
+        from quickfiles import netmounts
+        self.assertEqual(netmounts.parse_fstab("\n\n   \n# only comments\n"), [])
+        self.assertEqual(netmounts.parse_fstab("garbage cifs\n"), [])
+        # an SMB line whose device is not //server/share is not usable
+        self.assertEqual(netmounts.parse_fstab("notashare /mnt/x cifs rw 0 0\n"), [])
+
+    def test_a_live_mount_wins_over_the_fstab_entry(self):
+        """No duplicate row when the share is actually mounted."""
+        from quickfiles import netmounts
+        live = netmounts.parse_proc_mounts(
+            "//192.168.1.243/D /mnt/nas-d cifs rw 0 0\n")
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0].via, "cifs")
+        merged = {m.path: m for m in live}
+        for m in netmounts.parse_fstab(self.FSTAB):
+            merged.setdefault(m.path, m)
+        self.assertEqual(merged["/mnt/nas-d"].via, "cifs")   # live one kept
+        self.assertEqual(len(merged), 2)                     # plus /mnt/pub
