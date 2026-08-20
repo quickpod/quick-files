@@ -402,18 +402,24 @@ class ScanWorker(QThread):
         self.cancelled = False
 
     def run(self):
-        last = [0]
+        last = [0.0]
 
         def tick(n):
-            # one signal per 200 files: enough to look alive, not enough to
-            # flood the event loop on a 100k-file tree
-            if n - last[0] >= 200:
-                last[0] = n
+            # Time-based, not every-N-files.  A file-count threshold shows
+            # nothing at all while the scan is slow, which is precisely when
+            # the user needs to see it is alive: on a share busy with another
+            # copy the first 200 files can take a long while, and the window
+            # just read "Preparing to copy…" the whole time.
+            now = time.monotonic()
+            if now - last[0] >= 0.25:
+                last[0] = now
                 self.counted.emit(n)
 
+        gate = (fileops.route_gate(self.sources[0], self.dest)
+                if self.sources else None)
         try:
             plan = fileops.plan_transfer(self.sources, self.dest,
-                                         lambda: self.cancelled, tick)
+                                         lambda: self.cancelled, tick, gate)
         except fileops.QuickFilesError as e:
             self.failed.emit(str(e))
             return

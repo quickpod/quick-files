@@ -612,3 +612,63 @@ class TestNetworkDetection(unittest.TestCase):
                 f.write(b"y" * 4096)
             self.assertTrue(fileops.copy_stream(src, dst, gate=None))
             self.assertEqual(os.path.getsize(dst), 4096)
+
+
+class TestScanSharesTheRoute(unittest.TestCase):
+    """The scan must take turns with a running copy, not queue behind it.
+
+    Observed live: a ScanWorker parked in D state on the CIFS client's
+    wait_for_response while a bulk copy kept the SMB session busy, so the
+    second copy's "Preparing to copy" never advanced.
+    """
+
+    class Counting:
+        def __init__(self):
+            self.acquires = 0
+            self.held = 0
+            self.max_held = 0
+
+        def acquire(self, timeout=None):
+            self.acquires += 1
+            self.held += 1
+            self.max_held = max(self.max_held, self.held)
+            return True
+
+        def release(self):
+            self.held -= 1
+
+    def _tree(self, root, dirs=4, per_dir=5):
+        src = os.path.join(root, "src")
+        for i in range(dirs):
+            d = os.path.join(src, f"d{i}")
+            os.makedirs(d)
+            for j in range(per_dir):
+                open(os.path.join(d, f"f{j}.bin"), "w").close()
+        return src
+
+    def test_scan_takes_the_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = self._tree(d)
+            dest = os.path.join(d, "dest"); os.makedirs(dest)
+            g = self.Counting()
+            plan = fileops.plan_transfer([src], dest, gate=g)
+            self.assertEqual(plan.files, 20)
+            self.assertGreater(g.acquires, 0, "scan never joined the route")
+            self.assertEqual(g.held, 0)          # always released
+            self.assertEqual(g.max_held, 1)      # never re-entered
+
+    def test_scan_yields_between_directories(self):
+        """Holding the route for the whole walk would just move the starvation."""
+        with tempfile.TemporaryDirectory() as d:
+            src = self._tree(d, dirs=6)
+            dest = os.path.join(d, "dest"); os.makedirs(dest)
+            g = self.Counting()
+            fileops.plan_transfer([src], dest, gate=g)
+            # one listing + one stat slice per directory, root included
+            self.assertGreaterEqual(g.acquires, 6)
+
+    def test_scan_runs_ungated_when_no_gate_is_given(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = self._tree(d)
+            dest = os.path.join(d, "dest"); os.makedirs(dest)
+            self.assertEqual(fileops.plan_transfer([src], dest).files, 20)

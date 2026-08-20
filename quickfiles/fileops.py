@@ -279,8 +279,8 @@ class TransferPlan:
 
 def plan_transfer(sources: list[str], dest_dir: str,
                   should_stop: Optional[Callable[[], bool]] = None,
-                  on_progress: Optional[Callable[[int], None]] = None
-                  ) -> TransferPlan:
+                  on_progress: Optional[Callable[[int], None]] = None,
+                  gate: "Optional[threading.Lock]" = None) -> TransferPlan:
     """Expand *sources* into a file-level :class:`TransferPlan` for *dest_dir*.
 
     Directories are walked, so ``plan.files``/``plan.total_bytes`` describe the
@@ -306,12 +306,12 @@ def plan_transfer(sources: list[str], dest_dir: str,
             # pasting into the folder the item already lives in -> copy beside
             dst = unique_name(dest_dir, os.path.basename(src))
         plan.roots.append((src, dst))
-        _walk_into(plan, src, dst, is_dir, should_stop, on_progress)
+        _walk_into(plan, src, dst, is_dir, should_stop, on_progress, gate)
     return plan
 
 
 def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
-               should_stop, on_progress) -> None:
+               should_stop, on_progress, gate=None) -> None:
     """Append the ops for one top-level item to *plan*."""
     if not is_dir:
         kind = "link" if os.path.islink(src) else "file"
@@ -349,41 +349,55 @@ def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
         s_dir, d_dir = stack.pop()
         if should_stop and should_stop():
             return
-        try:
-            entries = sorted(os.scandir(s_dir), key=lambda e: e.name)
-        except OSError:
-            continue                          # unreadable dir: skip, never fail
-        try:
-            existing = set(os.listdir(d_dir))
-        except OSError:
-            existing = set()                  # destination absent == no clashes
-        for e in entries:
+        # Take a turn on the route for the metadata reads too.  Without this
+        # the scan is not merely slower than a running copy, it is STARVED:
+        # observed on a live system as a ScanWorker parked in D state on the
+        # CIFS client's wait_for_response while a bulk copy kept the SMB
+        # session busy, so "Preparing to copy" never advanced. Sharing the gate
+        # gives the scan a turn between the copy's chunks.
+        with _hold(gate):
+            try:
+                entries = sorted(os.scandir(s_dir), key=lambda e: e.name)
+            except OSError:
+                continue                      # unreadable dir: skip, never fail
+            try:
+                existing = set(os.listdir(d_dir))
+            except OSError:
+                existing = set()              # destination absent == no clashes
+        # Entry type and size are read in gated slices.  On CIFS a directory
+        # entry may not carry its type, so is_dir()/stat() can each cost a
+        # round-trip -- exactly the calls that were queueing behind a running
+        # copy.  Slicing shares the route without paying an acquire per entry,
+        # and bounds how long one huge directory can hold it.
+        for i in range(0, len(entries), 256):
             if should_stop and should_stop():
                 return
-            t = os.path.join(d_dir, e.name)
-            try:
-                is_link = e.is_symlink()
-                is_dir_e = e.is_dir(follow_symlinks=False)
-            except OSError:
-                is_link, is_dir_e = False, False
-            if is_link:
-                plan.ops.append(("link", e.path, t))
-                plan.files += 1
-            elif is_dir_e:
-                plan.ops.append(("dir", e.path, t))
-                plan.dirs += 1
-                stack.append((e.path, t))
-            else:
-                plan.ops.append(("file", e.path, t))
-                plan.files += 1
-                try:
-                    size = e.stat(follow_symlinks=False).st_size
-                except OSError:
-                    size = 0
-                plan.total_bytes += size
-                plan.sizes[t] = size
-            if e.name in existing:
-                plan.conflicts.append(t)
+            with _hold(gate):
+                for e in entries[i:i + 256]:
+                    t = os.path.join(d_dir, e.name)
+                    try:
+                        is_link = e.is_symlink()
+                        is_dir_e = e.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_link, is_dir_e = False, False
+                    if is_link:
+                        plan.ops.append(("link", e.path, t))
+                        plan.files += 1
+                    elif is_dir_e:
+                        plan.ops.append(("dir", e.path, t))
+                        plan.dirs += 1
+                        stack.append((e.path, t))
+                    else:
+                        plan.ops.append(("file", e.path, t))
+                        plan.files += 1
+                        try:
+                            size = e.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            size = 0
+                        plan.total_bytes += size
+                        plan.sizes[t] = size
+                    if e.name in existing:
+                        plan.conflicts.append(t)
             if on_progress:
                 on_progress(plan.files)
 
@@ -391,6 +405,25 @@ def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
 # Big enough that a network round-trip is not the bottleneck, small enough
 # that Cancel still feels immediate on a slow share.
 _CHUNK = 4 * 1024 * 1024
+
+class _hold:
+    """Hold a route gate, if there is one.  Never blocks forever."""
+
+    __slots__ = ("_gate", "_held")
+
+    def __init__(self, gate):
+        self._gate, self._held = gate, False
+
+    def __enter__(self):
+        if self._gate is not None:
+            self._held = self._gate.acquire(timeout=30)
+        return self
+
+    def __exit__(self, *exc):
+        if self._held:
+            self._gate.release()
+        return False
+
 
 _route_locks: "dict[tuple, threading.Lock]" = {}
 _route_guard = threading.Lock()
