@@ -430,7 +430,12 @@ class TransferWorker(QThread):
     items, so Cancel works on a one-folder copy.
     """
 
-    progress = pyqtSignal(int, int, str)     # files done, bytes done, name
+    # files done, bytes done, name, units/sec, seconds left (-1 = not yet known)
+    #
+    # qlonglong, NOT int: PyQt maps a bare `int` onto C++ `int`, so a byte
+    # count silently wrapped to negative once a copy passed 2 GiB -- reported
+    # from the field as "-343035993 B of 356 GB" with the bar stuck at 0%.
+    progress = pyqtSignal('qlonglong', 'qlonglong', str, float, float)
     error = pyqtSignal(str)
     done = pyqtSignal()
 
@@ -444,9 +449,31 @@ class TransferWorker(QThread):
         self.errors: list = []
         self.files_done = 0
         self.bytes_done = 0
+        # Totals for the work actually queued.  _plan_ready narrows these once
+        # the user's skip choices are known, so the ETA counts down to what is
+        # really going to be copied rather than to the whole scan.
+        self.total_files = plan.files
+        self.total_bytes = plan.total_bytes
+        self._rate = fileops.RateEstimator()
+        self._current = ""
 
     def _stop(self) -> bool:
         return self.cancelled
+
+    def _emit(self):
+        """Publish progress with a smoothed rate and an ETA.
+
+        Bytes are the honest unit when the job has any; a tree of empty files
+        has none, so fall back to counting files rather than showing no ETA.
+        """
+        if self.total_bytes > 0:
+            done, total = self.bytes_done, self.total_bytes
+        else:
+            done, total = self.files_done, self.total_files
+        self._rate.update(done)
+        eta = self._rate.eta(max(0, total - done))
+        self.progress.emit(self.files_done, self.bytes_done, self._current,
+                           self._rate.rate, -1.0 if eta is None else eta)
 
     def run(self):
         # Moving within one filesystem is a rename: keep that fast path rather
@@ -462,9 +489,8 @@ class TransferWorker(QThread):
             now = time.monotonic()
             if now - last_emit[0] >= 0.1:     # 10 Hz is plenty for a human
                 last_emit[0] = now
-                self.progress.emit(self.files_done, self.bytes_done, self._current)
+                self._emit()
 
-        self._current = ""
         for kind, src, dst in self.plan.ops:
             if self.cancelled:
                 break
@@ -477,8 +503,7 @@ class TransferWorker(QThread):
                     break                     # cancelled mid-file
                 if kind != "dir":
                     self.files_done += 1
-                    self.progress.emit(self.files_done, self.bytes_done,
-                                       self._current)
+                    self._emit()
             except fileops.QuickFilesError as e:
                 self.errors.append(str(e))
                 if len(self.errors) == 1:
@@ -498,10 +523,12 @@ class TransferWorker(QThread):
         try:
             for src, dst in self.plan.roots:
                 os.rename(src, dst)
-                self.files_done = self.plan.files
-                self.bytes_done = self.plan.total_bytes
+                self.files_done = self.total_files
+                self.bytes_done = self.total_bytes
+                self._current = os.path.basename(src)
+                # a rename is instant: no rate to smooth, no time to predict
                 self.progress.emit(self.files_done, self.bytes_done,
-                                   os.path.basename(src))
+                                   self._current, 0.0, 0.0)
                 self.completed.append((src, dst))
         except OSError:
             self.completed.clear()
@@ -2820,22 +2847,33 @@ class MainWindow(QMainWindow):
                                     5000)
             return
 
+        # Totals for what is actually queued, not for the whole scan: the user
+        # may have skipped a large part of it, and an ETA counting down to work
+        # that will never run is worse than none.
         total_files = sum(1 for k, _s, _d in todo if k != "dir")
+        total_bytes = sum(plan.sizes.get(d, 0) for _k, _s, d in todo)
+
         verb = "Moving" if move else "Copying"
         dlg = QProgressDialog(f"{verb}…", "Cancel", 0, 1000, self)
         dlg.setWindowTitle(APP_TITLE)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
+        # Reaching the maximum makes QProgressDialog reset and hide itself, so
+        # a last chunk landing exactly on 100% would tear the window down while
+        # the move still had sources to remove.  We close it in `done`.
+        dlg.setAutoReset(False)
+        dlg.setAutoClose(False)
         dlg.setValue(0)
         dlg.show()                               # explicit, so it always appears
 
         w = TransferWorker(plan, move, skip, self)
         w.plan.ops = todo
+        w.total_files, w.total_bytes = total_files, total_bytes
         self._transfers.append(w)                # a list, not one slot: a second
         self._transfer = w                       # copy no longer displaces the first
         w.progress.connect(
-            lambda n, b, name: self._transfer_tick(
-                dlg, verb, n, b, name, total_files, plan.total_bytes))
+            lambda n, b, name, rate, eta: self._transfer_tick(
+                dlg, verb, n, b, name, rate, eta, total_files, total_bytes))
         w.error.connect(lambda msg: QMessageBox.warning(self, APP_TITLE, msg))
         w.done.connect(lambda: (dlg.setValue(1000), dlg.close(),
                                 self._transfer_done(w, move, replaced)))
@@ -2843,16 +2881,31 @@ class MainWindow(QMainWindow):
         w.start()
 
     @staticmethod
-    def _transfer_tick(dlg, verb, files_done, bytes_done, name,
+    def _transfer_tick(dlg, verb, files_done, bytes_done, name, rate, eta,
                        total_files, total_bytes):
         if total_bytes > 0:
-            dlg.setValue(min(1000, int(1000 * bytes_done / total_bytes)))
+            pct = int(1000 * bytes_done / total_bytes)
         elif total_files:
-            dlg.setValue(min(1000, int(1000 * files_done / total_files)))
-        dlg.setLabelText(
-            f"{verb} {files_done:,} of {total_files:,} files\n"
-            f"{fileops.human_size(bytes_done)} of "
-            f"{fileops.human_size(total_bytes)}\n{name}")
+            pct = int(1000 * files_done / total_files)
+        else:
+            pct = 0
+        # Clamped at both ends.  A value outside 0..1000 silently renders as 0%,
+        # which is how a 32-bit overflow in the byte count used to show up as a
+        # bar stuck at zero rather than as an obvious fault.
+        pct = max(0, min(1000, pct))
+        dlg.setValue(pct)
+
+        # The bar renders whole percent only, so a 356 GB copy shows "0%" for
+        # its first 3.5 GB and looks stuck.  Carry a finer figure in the text.
+        line = (f"{verb} {files_done:,} of {total_files:,} files  "
+                f"({pct / 10:.1f}%)\n"
+                f"{fileops.human_size(bytes_done)} of "
+                f"{fileops.human_size(total_bytes)}")
+        if rate > 0:
+            line += f"  ({fileops.human_size(int(rate))}/s)"
+        left = fileops.human_duration(None if eta < 0 else eta)
+        line += f"\n{left + ' remaining' if left else 'Estimating time…'}\n{name}"
+        dlg.setLabelText(line)
 
     @staticmethod
     def _drop_subtree(plan, root_dst: str, skip: set):

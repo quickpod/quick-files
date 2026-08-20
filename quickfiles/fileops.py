@@ -35,6 +35,88 @@ def human_size(n: Optional[int]) -> str:
     return f"{value:,.0f} EB"
 
 
+def human_duration(seconds: Optional[float]) -> str:
+    """Explorer-style remaining time: 'About 2 minutes', '45 seconds'.
+
+    Deliberately coarse.  A copy's rate moves around far too much to justify
+    '1 minute 47 seconds', and a number that precise invites the user to
+    believe it.
+    """
+    if seconds is None or seconds < 0:
+        return ""
+    if seconds < 10:
+        return "a few seconds"
+    if seconds < 60:
+        return f"{int(seconds / 5) * 5} seconds"
+    if seconds < 3600:
+        mins = int(round(seconds / 60))
+        return f"{mins} minute{'s' if mins != 1 else ''}"
+    hours, mins = divmod(int(round(seconds / 60)), 60)
+    if mins:
+        return (f"{hours} hour{'s' if hours != 1 else ''} "
+                f"{mins} minute{'s' if mins != 1 else ''}")
+    return f"{hours} hour{'s' if hours != 1 else ''}"
+
+
+class RateEstimator:
+    """Exponentially-weighted transfer rate, for an ETA that holds still.
+
+    A plain total/elapsed average is dominated by however the first seconds
+    went and barely responds afterwards -- bad on a network share that starts
+    fast and settles.  An instantaneous rate jitters so hard the ETA is
+    unreadable.  An EWMA over a few seconds tracks reality without flickering.
+
+    Fed a running total (bytes, or file count when the job has no bytes), so
+    callers never have to compute deltas themselves.
+    """
+
+    __slots__ = ("_halflife", "_last_total", "_last_t", "_rate", "_started")
+
+    def __init__(self, halflife: float = 3.0):
+        self._halflife = halflife
+        self._last_total = 0
+        self._last_t: Optional[float] = None
+        self._rate = 0.0
+        self._started: Optional[float] = None
+
+    def update(self, total_done: int, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self._last_t is None:
+            self._last_t = self._started = now
+            self._last_total = total_done
+            return
+        dt = now - self._last_t
+        if dt <= 0:
+            return
+        sample = (total_done - self._last_total) / dt
+        self._last_total, self._last_t = total_done, now
+        if self._rate == 0.0:
+            self._rate = sample
+        else:
+            alpha = 1.0 - 0.5 ** (dt / self._halflife)
+            self._rate += alpha * (sample - self._rate)
+
+    @property
+    def rate(self) -> float:
+        """Units per second; 0.0 until there is something to go on."""
+        return max(0.0, self._rate)
+
+    def eta(self, remaining: int) -> Optional[float]:
+        """Seconds left for *remaining* units, or None while unknowable.
+
+        Suppressed for the first moment of a copy: an ETA derived from one
+        sample is noise, and a wildly wrong number that then collapses is
+        worse than showing nothing.
+        """
+        if remaining <= 0:
+            return 0.0
+        if self._rate <= 0 or self._started is None:
+            return None
+        if (self._last_t or 0) - self._started < 1.0:
+            return None
+        return remaining / self._rate
+
+
 def type_description(path: str, mime: str = "") -> str:
     """A short Explorer-style 'Type' cell: 'Folder', 'PNG image', 'Text'."""
     if os.path.isdir(path):
@@ -175,7 +257,8 @@ class TransferPlan:
       ``"link"``  -- recreate the symlink *src* at *dst*
     """
 
-    __slots__ = ("ops", "files", "dirs", "total_bytes", "conflicts", "roots")
+    __slots__ = ("ops", "files", "dirs", "total_bytes", "conflicts", "roots",
+                 "sizes")
 
     def __init__(self):
         self.ops: list[tuple[str, str, str]] = []
@@ -186,6 +269,11 @@ class TransferPlan:
         self.conflicts: list[str] = []
         # (src, dst) of the top-level items, for undo bookkeeping
         self.roots: list[tuple[str, str]] = []
+        # dst -> size, recorded during the walk.  The caller needs a byte total
+        # for whatever subset survives the user's skip choices, and looking
+        # those sizes up again would mean a second stat of every file -- on a
+        # network share, a second walk as slow as the first.
+        self.sizes: dict[str, int] = {}
 
 
 def plan_transfer(sources: list[str], dest_dir: str,
@@ -230,9 +318,11 @@ def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
         plan.files += 1
         if kind == "file":
             try:
-                plan.total_bytes += os.lstat(src).st_size
+                size = os.lstat(src).st_size
             except OSError:
-                pass
+                size = 0
+            plan.total_bytes += size
+            plan.sizes[dst] = size
         if os.path.lexists(dst):
             plan.conflicts.append(dst)
         if on_progress:
@@ -265,9 +355,11 @@ def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
             plan.files += 1
             if kind == "file":
                 try:
-                    plan.total_bytes += os.lstat(s).st_size
+                    size = os.lstat(s).st_size
                 except OSError:
-                    pass
+                    size = 0
+                plan.total_bytes += size
+                plan.sizes[t] = size
             if os.path.lexists(t):
                 plan.conflicts.append(t)
             if on_progress:

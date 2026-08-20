@@ -468,3 +468,45 @@ class TestApps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHumanDuration(unittest.TestCase):
+    def test_scale(self):
+        self.assertEqual(fileops.human_duration(3), "a few seconds")
+        self.assertEqual(fileops.human_duration(47), "45 seconds")
+        self.assertEqual(fileops.human_duration(60), "1 minute")
+        self.assertEqual(fileops.human_duration(150), "2 minutes")
+        self.assertEqual(fileops.human_duration(3600), "1 hour")
+        self.assertEqual(fileops.human_duration(3600 * 2 + 300), "2 hours 5 minutes")
+
+    def test_unknown_is_blank(self):
+        self.assertEqual(fileops.human_duration(None), "")
+        self.assertEqual(fileops.human_duration(-1), "")
+
+
+class TestRateEstimator(unittest.TestCase):
+    def test_converges_on_a_steady_rate(self):
+        r = fileops.RateEstimator()
+        t, done = 0.0, 0
+        r.update(done, t)
+        for _ in range(60):                    # 6 s at 1 MB per 100 ms
+            t += 0.1; done += 1_000_000
+            r.update(done, t)
+        self.assertAlmostEqual(r.rate, 10_000_000, delta=500_000)
+
+    def test_eta_is_withheld_until_there_is_evidence(self):
+        r = fileops.RateEstimator()
+        r.update(0, 0.0)
+        r.update(1_000_000, 0.1)
+        self.assertIsNone(r.eta(10_000_000))   # <1 s of samples: no guess
+        r.update(20_000_000, 2.0)
+        self.assertIsNotNone(r.eta(10_000_000))
+
+    def test_eta_zero_when_nothing_remains(self):
+        self.assertEqual(fileops.RateEstimator().eta(0), 0.0)
+
+    def test_no_division_by_zero_on_repeated_timestamps(self):
+        r = fileops.RateEstimator()
+        r.update(0, 5.0)
+        r.update(100, 5.0)                     # same instant
+        self.assertEqual(r.rate, 0.0)
