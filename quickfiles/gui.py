@@ -795,6 +795,16 @@ class MergeConflictDialog(QDialog):
         self.accept()
 
 
+def _is_merge(src: str, dst: str) -> bool:
+    """True when copying *src* onto *dst* means merging two real folders.
+
+    Symlinks are excluded deliberately: a link pointing at a directory is an
+    item to replace or skip, not a tree to merge into.
+    """
+    return (os.path.isdir(src) and not os.path.islink(src)
+            and os.path.isdir(dst) and not os.path.islink(dst))
+
+
 # ---------------------------------------------------------------------------
 # open-with dialog (every installed app + custom command)
 # ---------------------------------------------------------------------------
@@ -2745,8 +2755,16 @@ class MainWindow(QMainWindow):
         skip: set = set()
         replaced: list[dict] = []
 
-        # ---- top-level collisions: the familiar Replace / Keep both / Skip ---
-        root_conflicts = [(s, d) for s, d in plan.roots if os.path.lexists(d)]
+        # ---- top-level collisions ------------------------------------------
+        # A folder landing on an existing folder is a MERGE, not a collision,
+        # and must not raise the file-oriented dialog: "Skip" there reads as
+        # "skip the files that already exist" but meant "skip the whole
+        # folder", so choosing it threw away every new file in the tree.
+        # Folders merge silently; the collisions that actually need a decision
+        # are the individual files inside, handled below.  Only a genuine
+        # item-level clash -- file onto file, or a type mismatch -- asks here.
+        root_conflicts = [(s, d) for s, d in plan.roots
+                          if os.path.lexists(d) and not _is_merge(s, d)]
         sticky = None
         remaining = len(root_conflicts)
         to_replace: list[str] = []
@@ -2765,8 +2783,6 @@ class MainWindow(QMainWindow):
             elif choice == ConflictDialog.KEEP_BOTH:
                 self._retarget(plan, dst,
                                fileops.unique_name(dest, os.path.basename(dst)))
-            elif os.path.isdir(dst) and not os.path.islink(dst):
-                pass          # folder + Replace == merge; files handled below
             else:
                 to_replace.append(dst)
 
