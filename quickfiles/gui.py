@@ -456,6 +456,13 @@ class TransferWorker(QThread):
         self.total_bytes = plan.total_bytes
         self._rate = fileops.RateEstimator()
         self._current = ""
+        # Shared with any other transfer running the same source->target route,
+        # so several copies onto one share divide the bandwidth instead of
+        # fighting over it.  Derived from the first root; every op in a plan
+        # goes between the same pair of devices.
+        self._gate = None
+        if plan.roots:
+            self._gate = fileops.route_gate(plan.roots[0][0], plan.roots[0][1])
 
     def _stop(self) -> bool:
         return self.cancelled
@@ -498,7 +505,8 @@ class TransferWorker(QThread):
                 continue
             self._current = os.path.basename(src)
             try:
-                ok = fileops.run_op(kind, src, dst, on_bytes, self._stop)
+                ok = fileops.run_op(kind, src, dst, on_bytes, self._stop,
+                                    self._gate)
                 if not ok:
                     break                     # cancelled mid-file
                 if kind != "dir":
@@ -2755,8 +2763,13 @@ class MainWindow(QMainWindow):
                                    ("move" if move else "copy") + "…",
                                    "Cancel", 0, 0, self)
         scan_dlg.setWindowTitle(APP_TITLE)
-        scan_dlg.setWindowModality(Qt.WindowModal)
+        # NOT modal.  A window-modal progress dialog locked the whole window for
+        # the duration of the copy, so the user could not browse, could not open
+        # another folder, and could not start a second transfer -- the file
+        # manager was unusable for as long as its own copy ran.
+        scan_dlg.setWindowModality(Qt.NonModal)
         scan_dlg.setMinimumDuration(0)
+        self._stagger(scan_dlg)
         scan_dlg.setValue(0)
         scan_dlg.show()                          # explicit: never rely on auto-show
 
@@ -2856,13 +2869,16 @@ class MainWindow(QMainWindow):
         verb = "Moving" if move else "Copying"
         dlg = QProgressDialog(f"{verb}…", "Cancel", 0, 1000, self)
         dlg.setWindowTitle(APP_TITLE)
-        dlg.setWindowModality(Qt.WindowModal)
+        # Non-modal, so the window stays usable and several transfers can run
+        # at once -- each keeps its own progress window and its own Cancel.
+        dlg.setWindowModality(Qt.NonModal)
         dlg.setMinimumDuration(0)
         # Reaching the maximum makes QProgressDialog reset and hide itself, so
         # a last chunk landing exactly on 100% would tear the window down while
         # the move still had sources to remove.  We close it in `done`.
         dlg.setAutoReset(False)
         dlg.setAutoClose(False)
+        self._stagger(dlg)
         dlg.setValue(0)
         dlg.show()                               # explicit, so it always appears
 
@@ -2879,6 +2895,18 @@ class MainWindow(QMainWindow):
                                 self._transfer_done(w, move, replaced)))
         dlg.canceled.connect(lambda: setattr(w, "cancelled", True))
         w.start()
+
+    def _stagger(self, dlg):
+        """Offset each concurrent progress window so they do not stack.
+
+        Now that transfers run several at a time, Qt would place every one of
+        them at the same spot and only the last would be visible.
+        """
+        n = len(self._transfers) + len(self._scans)
+        if not n:
+            return
+        g = self.geometry()
+        dlg.move(g.x() + 60 + 30 * n, g.y() + 90 + 30 * n)
 
     @staticmethod
     def _transfer_tick(dlg, verb, files_done, bytes_done, name, rate, eta,

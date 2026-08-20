@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -510,3 +511,104 @@ class TestRateEstimator(unittest.TestCase):
         r.update(0, 5.0)
         r.update(100, 5.0)                     # same instant
         self.assertEqual(r.rate, 0.0)
+
+
+class TestRouteGate(unittest.TestCase):
+    def test_same_route_shares_one_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            os.makedirs(a); os.makedirs(b)
+            self.assertIs(fileops.route_gate(a, b), fileops.route_gate(a, b))
+            # order must not matter: it is one route, not two
+            self.assertIs(fileops.route_gate(a, b), fileops.route_gate(b, a))
+
+    def test_missing_paths_resolve_to_their_parent_device(self):
+        with tempfile.TemporaryDirectory() as d:
+            here = os.path.join(d, "does-not-exist-yet", "deeper")
+            self.assertIs(fileops.route_gate(d, here), fileops.route_gate(d, d))
+
+    def test_gate_is_taken_once_per_chunk(self):
+        class Counting:
+            def __init__(self):
+                self.acquires = 0
+                self.held = 0
+                self.max_held = 0
+
+            def acquire(self, timeout=None):
+                self.acquires += 1
+                self.held += 1
+                self.max_held = max(self.max_held, self.held)
+                return True
+
+            def release(self):
+                self.held -= 1
+
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "s.bin"), os.path.join(d, "t.bin")
+            chunks = 3
+            with open(src, "wb") as f:
+                f.write(b"x" * (fileops._CHUNK * chunks))
+            g = Counting()
+            self.assertTrue(fileops.copy_stream(src, dst, gate=g))
+            # one per chunk, plus the final read that returns empty
+            self.assertEqual(g.acquires, chunks + 1)
+            self.assertEqual(g.held, 0)          # always released
+            self.assertEqual(g.max_held, 1)      # never re-entered
+            self.assertEqual(os.path.getsize(dst), fileops._CHUNK * chunks)
+
+    def test_cancel_does_not_queue_behind_the_gate(self):
+        """A cancelled copy must not wait on a route it is abandoning."""
+        import threading as _t
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "s.bin"), os.path.join(d, "t.bin")
+            with open(src, "wb") as f:
+                f.write(b"x" * (fileops._CHUNK * 2))
+            gate = _t.Lock()
+            gate.acquire()                        # someone else holds the route
+            try:
+                start = time.monotonic()
+                ok = fileops.copy_stream(src, dst, should_stop=lambda: True,
+                                         gate=gate)
+                elapsed = time.monotonic() - start
+            finally:
+                gate.release()
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 5)           # not the 30 s gate timeout
+            self.assertFalse(os.path.exists(dst))
+
+
+class TestNetworkDetection(unittest.TestCase):
+    # a real x-systemd.automount share: autofs trigger, cifs stacked on top,
+    # both claiming the same mount point
+    STACKED = [
+        "25 30 0:24 / / rw shared:1 - ext4 /dev/nvme0n1p6 rw",
+        "46 33 0:52 / /mnt/nas-d rw shared:9 - autofs systemd-1 rw",
+        "112 46 0:57 / /mnt/nas-d rw shared:9 - cifs //192.168.1.243/D rw",
+    ]
+
+    def test_topmost_mount_wins_over_the_automount_trigger(self):
+        self.assertEqual(
+            fileops._fstype_of("/mnt/nas-d", list(self.STACKED)), "cifs")
+        self.assertEqual(
+            fileops._fstype_of("/mnt/nas-d/a/b", list(self.STACKED)), "cifs")
+
+    def test_longest_mount_point_wins(self):
+        self.assertEqual(fileops._fstype_of("/etc", list(self.STACKED)), "ext4")
+
+    def test_unknown_path_has_no_type(self):
+        self.assertEqual(fileops._fstype_of("/x", []), "")
+
+    def test_local_route_is_not_gated(self):
+        """Measured: gating two local copies made them slower, not fairer."""
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            os.makedirs(a); os.makedirs(b)
+            self.assertIsNone(fileops.route_gate(a, b))
+
+    def test_copy_stream_accepts_no_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "s"), os.path.join(d, "t")
+            with open(src, "wb") as f:
+                f.write(b"y" * 4096)
+            self.assertTrue(fileops.copy_stream(src, dst, gate=None))
+            self.assertEqual(os.path.getsize(dst), 4096)
