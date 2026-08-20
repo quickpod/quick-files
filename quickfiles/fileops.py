@@ -160,33 +160,182 @@ def delete_permanently(paths: Iterable[str]) -> None:
 # copy / move with progress + collision handling
 # ---------------------------------------------------------------------------
 
-def plan_transfer(sources: list[str], dest_dir: str) -> list[tuple[str, str]]:
-    """[(src, dst), ...] for copying *sources* into *dest_dir*, auto-renaming
-    collisions Explorer-style.  Refuses copying a directory into itself."""
-    out = []
+class TransferPlan:
+    """A flat, file-level work list for a copy or move.
+
+    The GUI needs three things the old top-level-only plan could not give it:
+    a real item count, a real byte total, and one entry per file so progress
+    advances while a single large folder is being copied.  Walking up front
+    costs one pass over the tree; on a network share that is far cheaper than
+    the copy itself and it is what makes the progress bar honest.
+
+    ``ops`` entries are ``(kind, src, dst)`` where *kind* is:
+      ``"dir"``   -- create *dst* (no source bytes)
+      ``"file"``  -- copy *src* to *dst*
+      ``"link"``  -- recreate the symlink *src* at *dst*
+    """
+
+    __slots__ = ("ops", "files", "dirs", "total_bytes", "conflicts", "roots")
+
+    def __init__(self):
+        self.ops: list[tuple[str, str, str]] = []
+        self.files = 0
+        self.dirs = 0
+        self.total_bytes = 0
+        # dst paths that already exist -- resolved by the GUI before running
+        self.conflicts: list[str] = []
+        # (src, dst) of the top-level items, for undo bookkeeping
+        self.roots: list[tuple[str, str]] = []
+
+
+def plan_transfer(sources: list[str], dest_dir: str,
+                  should_stop: Optional[Callable[[], bool]] = None,
+                  on_progress: Optional[Callable[[int], None]] = None
+                  ) -> TransferPlan:
+    """Expand *sources* into a file-level :class:`TransferPlan` for *dest_dir*.
+
+    Directories are walked, so ``plan.files``/``plan.total_bytes`` describe the
+    whole job rather than the number of icons the user selected.  Existing
+    destinations are recorded in ``plan.conflicts`` and left in the plan; the
+    caller decides replace/skip/keep-both.  Refuses copying a directory into
+    itself, and never follows symlinks.
+    """
+    plan = TransferPlan()
     dest_real = os.path.realpath(dest_dir)
     for src in sources:
+        if should_stop and should_stop():
+            break
         src = os.path.abspath(src)
-        if os.path.isdir(src):
-            inside = os.path.commonpath([os.path.realpath(src)])
-            if dest_real == os.path.realpath(src) or \
-               dest_real.startswith(os.path.realpath(src) + os.sep):
+        is_dir = os.path.isdir(src) and not os.path.islink(src)
+        if is_dir:
+            src_real = os.path.realpath(src)
+            if dest_real == src_real or dest_real.startswith(src_real + os.sep):
                 raise QuickFilesError(
                     f"Cannot copy '{os.path.basename(src)}' into itself.")
         dst = os.path.join(dest_dir, os.path.basename(src))
-        if os.path.exists(dst):
-            if os.path.realpath(dst) == os.path.realpath(src):
-                dst = unique_name(dest_dir, os.path.basename(src))  # copy-beside
+        if os.path.realpath(dst) == os.path.realpath(src):
+            # pasting into the folder the item already lives in -> copy beside
+            dst = unique_name(dest_dir, os.path.basename(src))
+        plan.roots.append((src, dst))
+        _walk_into(plan, src, dst, is_dir, should_stop, on_progress)
+    return plan
+
+
+def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
+               should_stop, on_progress) -> None:
+    """Append the ops for one top-level item to *plan*."""
+    if not is_dir:
+        kind = "link" if os.path.islink(src) else "file"
+        plan.ops.append((kind, src, dst))
+        plan.files += 1
+        if kind == "file":
+            try:
+                plan.total_bytes += os.lstat(src).st_size
+            except OSError:
+                pass
+        if os.path.lexists(dst):
+            plan.conflicts.append(dst)
+        if on_progress:
+            on_progress(plan.files)
+        return
+
+    plan.ops.append(("dir", src, dst))
+    plan.dirs += 1
+    if os.path.lexists(dst):
+        plan.conflicts.append(dst)
+    for root, dnames, fnames in os.walk(src, onerror=lambda e: None):
+        if should_stop and should_stop():
+            return
+        rel = os.path.relpath(root, src)
+        base = dst if rel == "." else os.path.join(dst, rel)
+        for d in dnames:
+            s, t = os.path.join(root, d), os.path.join(base, d)
+            if os.path.islink(s):
+                plan.ops.append(("link", s, t))
+                plan.files += 1
             else:
-                dst = unique_name(dest_dir, os.path.basename(src))
-        out.append((src, dst))
-    return out
+                plan.ops.append(("dir", s, t))
+                plan.dirs += 1
+            if os.path.lexists(t):
+                plan.conflicts.append(t)
+        for f in fnames:
+            s, t = os.path.join(root, f), os.path.join(base, f)
+            kind = "link" if os.path.islink(s) else "file"
+            plan.ops.append((kind, s, t))
+            plan.files += 1
+            if kind == "file":
+                try:
+                    plan.total_bytes += os.lstat(s).st_size
+                except OSError:
+                    pass
+            if os.path.lexists(t):
+                plan.conflicts.append(t)
+            if on_progress:
+                on_progress(plan.files)
+
+
+# Big enough that a network round-trip is not the bottleneck, small enough
+# that Cancel still feels immediate on a slow share.
+_CHUNK = 4 * 1024 * 1024
+
+
+def copy_stream(src: str, dst: str,
+                on_bytes: Optional[Callable[[int], None]] = None,
+                should_stop: Optional[Callable[[], bool]] = None) -> bool:
+    """Copy one regular file chunk by chunk.
+
+    Reports each chunk through *on_bytes* so a single multi-gigabyte file still
+    moves the progress bar, and checks *should_stop* between chunks so Cancel
+    works inside one file instead of only between files.  Returns False when
+    cancelled, having removed the partial destination.
+    """
+    try:
+        with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
+            while True:
+                if should_stop and should_stop():
+                    fdst.close()
+                    try:
+                        os.unlink(dst)          # never leave a truncated file
+                    except OSError:
+                        pass
+                    return False
+                buf = fsrc.read(_CHUNK)
+                if not buf:
+                    break
+                fdst.write(buf)
+                if on_bytes:
+                    on_bytes(len(buf))
+        shutil.copystat(src, dst, follow_symlinks=False)
+        return True
+    except OSError as e:
+        raise QuickFilesError(f"Copy failed: {e}") from e
+
+
+def run_op(kind: str, src: str, dst: str,
+           on_bytes: Optional[Callable[[int], None]] = None,
+           should_stop: Optional[Callable[[], bool]] = None) -> bool:
+    """Execute one :class:`TransferPlan` op.  False means cancelled."""
+    try:
+        if kind == "dir":
+            os.makedirs(dst, exist_ok=True)     # exist_ok => folders MERGE
+            return True
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if kind == "link":
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(os.readlink(src), dst)
+            return True
+        return copy_stream(src, dst, on_bytes, should_stop)
+    except OSError as e:
+        raise QuickFilesError(f"Copy failed: {e}") from e
 
 
 def copy_one(src: str, dst: str) -> None:
     try:
         if os.path.isdir(src) and not os.path.islink(src):
-            shutil.copytree(src, dst, symlinks=True)
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
         else:
             shutil.copy2(src, dst, follow_symlinks=False)
     except OSError as e:

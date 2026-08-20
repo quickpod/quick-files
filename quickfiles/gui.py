@@ -384,32 +384,139 @@ class TileDelegate(StemEditMixin, QStyledItemDelegate):
 # background workers
 # ---------------------------------------------------------------------------
 
+class ScanWorker(QThread):
+    """Walk the sources to build a file-level plan, off the GUI thread.
+
+    On a network share this can take seconds, which is exactly why it must not
+    run on the GUI thread -- doing so was what made a large paste look like the
+    app had hung before any progress window appeared.
+    """
+
+    counted = pyqtSignal(int)                # files seen so far (live feedback)
+    ready = pyqtSignal(object)               # fileops.TransferPlan
+    failed = pyqtSignal(str)
+
+    def __init__(self, sources: list, dest: str, parent=None):
+        super().__init__(parent)
+        self.sources, self.dest = sources, dest
+        self.cancelled = False
+
+    def run(self):
+        last = [0]
+
+        def tick(n):
+            # one signal per 200 files: enough to look alive, not enough to
+            # flood the event loop on a 100k-file tree
+            if n - last[0] >= 200:
+                last[0] = n
+                self.counted.emit(n)
+
+        try:
+            plan = fileops.plan_transfer(self.sources, self.dest,
+                                         lambda: self.cancelled, tick)
+        except fileops.QuickFilesError as e:
+            self.failed.emit(str(e))
+            return
+        if not self.cancelled:
+            self.ready.emit(plan)
+
+
 class TransferWorker(QThread):
-    progress = pyqtSignal(int, str)          # index, current name
+    """Run a :class:`fileops.TransferPlan`, reporting real progress.
+
+    Progress is emitted per file and per chunk, so a single large folder -- or
+    a single large file -- advances the bar instead of sitting at 0% until it
+    finishes.  Cancellation is checked between chunks, not between top-level
+    items, so Cancel works on a one-folder copy.
+    """
+
+    progress = pyqtSignal(int, int, str)     # files done, bytes done, name
     error = pyqtSignal(str)
     done = pyqtSignal()
 
-    def __init__(self, pairs: list, move: bool, parent=None):
+    def __init__(self, plan, move: bool, skip: set = None, parent=None):
         super().__init__(parent)
-        self.pairs = pairs
+        self.plan = plan
         self.move = move
+        self.skip = skip or set()            # dst paths the user chose to skip
         self.cancelled = False
-        self.completed: list = []            # pairs that actually ran (undo)
+        self.completed: list = []            # root pairs that ran (undo)
+        self.errors: list = []
+        self.files_done = 0
+        self.bytes_done = 0
+
+    def _stop(self) -> bool:
+        return self.cancelled
 
     def run(self):
-        for i, (src, dst) in enumerate(self.pairs):
+        # Moving within one filesystem is a rename: keep that fast path rather
+        # than copying byte-by-byte and deleting.
+        if self.move and self._try_fast_move():
+            self.done.emit()
+            return
+
+        last_emit = [0.0]
+
+        def on_bytes(n):
+            self.bytes_done += n
+            now = time.monotonic()
+            if now - last_emit[0] >= 0.1:     # 10 Hz is plenty for a human
+                last_emit[0] = now
+                self.progress.emit(self.files_done, self.bytes_done, self._current)
+
+        self._current = ""
+        for kind, src, dst in self.plan.ops:
             if self.cancelled:
                 break
-            self.progress.emit(i, os.path.basename(src))
+            if dst in self.skip:
+                continue
+            self._current = os.path.basename(src)
             try:
-                if self.move:
-                    fileops.move_one(src, dst)
-                else:
-                    fileops.copy_one(src, dst)
-                self.completed.append((src, dst))
+                ok = fileops.run_op(kind, src, dst, on_bytes, self._stop)
+                if not ok:
+                    break                     # cancelled mid-file
+                if kind != "dir":
+                    self.files_done += 1
+                    self.progress.emit(self.files_done, self.bytes_done,
+                                       self._current)
             except fileops.QuickFilesError as e:
-                self.error.emit(str(e))
+                self.errors.append(str(e))
+                if len(self.errors) == 1:
+                    self.error.emit(str(e))   # report the first, tally the rest
+
+        if self.move and not self.cancelled and not self.errors:
+            self._remove_sources()
+        if not self.cancelled:
+            self.completed = list(self.plan.roots)
         self.done.emit()
+
+    def _try_fast_move(self) -> bool:
+        """os.rename every root; False if any would cross a filesystem."""
+        for src, dst in self.plan.roots:
+            if os.path.lexists(dst):
+                return False                  # conflicts need the slow path
+        try:
+            for src, dst in self.plan.roots:
+                os.rename(src, dst)
+                self.files_done = self.plan.files
+                self.bytes_done = self.plan.total_bytes
+                self.progress.emit(self.files_done, self.bytes_done,
+                                   os.path.basename(src))
+                self.completed.append((src, dst))
+        except OSError:
+            self.completed.clear()
+            return False
+        return True
+
+    def _remove_sources(self):
+        for src, _dst in self.plan.roots:
+            try:
+                if os.path.isdir(src) and not os.path.islink(src):
+                    shutil.rmtree(src)
+                else:
+                    os.unlink(src)
+            except OSError as e:
+                self.errors.append(f"Could not remove {src}: {e}")
 
 
 class DirSizeWorker(QThread):
@@ -639,6 +746,42 @@ class ConflictDialog(QDialog):
         for label, val in (("&Replace", self.REPLACE),
                            ("&Keep both", self.KEEP_BOTH),
                            ("&Skip", self.SKIP)):
+            b = QPushButton(label, self)
+            b.clicked.connect(lambda _, v=val: self._pick(v))
+            row.addWidget(b)
+        cancel = QPushButton("Cancel", self)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        lay.addLayout(row)
+
+    def _pick(self, val):
+        self.choice = val
+        self.accept()
+
+
+class MergeConflictDialog(QDialog):
+    """One question for a whole batch of already-existing files.
+
+    Raised when a folder is merged into an existing one.  Asking per file is
+    unusable at 10,000 files, and never asking -- which is what the app did
+    before -- silently auto-renamed everything.
+    """
+
+    def __init__(self, count: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Replace or Skip Files")
+        self.choice = None
+        lay = QVBoxLayout(self)
+        lab = QLabel(f"The destination already has <b>{count:,}</b> file"
+                     f"{'s' if count != 1 else ''} with the same name"
+                     f"{'s' if count != 1 else ''}.", self)
+        lab.setWordWrap(True)
+        lay.addWidget(lab)
+        lay.addWidget(QLabel("What should happen to them?", self))
+        row = QHBoxLayout()
+        for label, val in ((f"&Replace the {count:,}", ConflictDialog.REPLACE),
+                           ("&Keep both", ConflictDialog.KEEP_BOTH),
+                           ("&Skip them", ConflictDialog.SKIP)):
             b = QPushButton(label, self)
             b.clicked.connect(lambda _, v=val: self._pick(v))
             row.addWidget(b)
@@ -1077,6 +1220,12 @@ class MainWindow(QMainWindow):
         self.resize(*self.cfg.get("window", [1100, 700]))
         self.icon_edge = int(self.cfg.get("icon_size", 96))
         self._transfer = None
+        # Lists, not single slots.  A second copy started while the first is
+        # still running used to overwrite the only reference to the first
+        # worker; concurrent transfers each need to stay alive and keep their
+        # own progress window.
+        self._transfers: list = []
+        self._scans: list = []
         self._archiver = None
         self._mounters: list = []
         self._bg_indexer = None
@@ -2507,8 +2656,17 @@ class MainWindow(QMainWindow):
         self.status.showMessage("Path copied", 2000)
 
     def paste(self):
+        # Every early return here used to be silent, so a paste that did
+        # nothing was indistinguishable from a paste that was still working --
+        # reported from the field as "the second copy is not visible".  The
+        # clipboard is owned by whichever app last wrote to it, so "no file
+        # URLs" is the normal, expected outcome when something else (a browser,
+        # a terminal) has taken it since the copy.  Say so.
         md = QApplication.clipboard().mimeData()
         if not md or not md.hasUrls():
+            self.status.showMessage(
+                "Nothing to paste - the clipboard has no files "
+                "(another application may have replaced its contents)", 6000)
             return
         move = False
         if md.hasFormat(GNOME_CLIP):
@@ -2517,10 +2675,15 @@ class MainWindow(QMainWindow):
             move = md.data(KDE_CUT).data() == b"1"
         sources = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
         if not sources:
+            self.status.showMessage(
+                "Nothing to paste - the clipboard holds remote items, "
+                "not local files", 6000)
             return
+        # The clipboard is NOT cleared here for a move any more: the transfer is
+        # asynchronous, so clearing now threw the source list away before the
+        # move had run, and a second paste then silently did nothing.  It is
+        # cleared in _transfer_done, once the move has actually succeeded.
         self._start_transfer(sources, self.current_dir(), move)
-        if move:
-            QApplication.clipboard().clear()
 
     def paste_shortcut(self):
         md = QApplication.clipboard().mimeData()
@@ -2544,30 +2707,50 @@ class MainWindow(QMainWindow):
                                     f"{'s' if len(made) != 1 else ''}", 3000)
 
     def _start_transfer(self, sources: list, dest: str, move: bool):
-        # Explorer-style conflict resolution up front, on the GUI thread.
+        """Scan, then resolve conflicts, then run -- each with real feedback.
+
+        The scan runs on a worker thread because walking a large tree on a
+        network share takes seconds, and doing it on the GUI thread is what made
+        a big paste look like the app had frozen.
+        """
         sources = [os.path.abspath(s) for s in sources]
-        dest_real = os.path.realpath(dest)
-        pairs: list[tuple[str, str]] = []
+        scan_dlg = QProgressDialog("Preparing to " +
+                                   ("move" if move else "copy") + "…",
+                                   "Cancel", 0, 0, self)
+        scan_dlg.setWindowTitle(APP_TITLE)
+        scan_dlg.setWindowModality(Qt.WindowModal)
+        scan_dlg.setMinimumDuration(0)
+        scan_dlg.setValue(0)
+        scan_dlg.show()                          # explicit: never rely on auto-show
+
+        s = ScanWorker(sources, dest, self)
+        self._scans.append(s)
+        s.counted.connect(lambda n: scan_dlg.setLabelText(
+            f"Preparing to {'move' if move else 'copy'}… {n:,} items found"))
+        s.failed.connect(lambda msg: (scan_dlg.cancel(),
+                                      QMessageBox.warning(self, APP_TITLE, msg)))
+        s.ready.connect(lambda plan: (scan_dlg.cancel(),
+                                      self._plan_ready(plan, dest, move)))
+        s.finished.connect(lambda: self._scans.remove(s)
+                           if s in self._scans else None)
+        scan_dlg.canceled.connect(lambda: setattr(s, "cancelled", True))
+        s.start()
+
+    def _plan_ready(self, plan, dest: str, move: bool):
+        """Resolve collisions against a file-level plan, then run it."""
+        if not plan.ops:
+            self.status.showMessage("Nothing to copy", 4000)
+            return
+
+        skip: set = set()
         replaced: list[dict] = []
-        to_replace: list[tuple[str, str]] = []
-        conflicts = []
-        for src in sources:
-            if os.path.isdir(src):
-                sr = os.path.realpath(src)
-                if dest_real == sr or dest_real.startswith(sr + os.sep):
-                    QMessageBox.warning(self, APP_TITLE,
-                                        f"Cannot copy '{os.path.basename(src)}' into itself.")
-                    return
-            dst = os.path.join(dest, os.path.basename(src))
-            if os.path.exists(dst) and os.path.realpath(dst) != os.path.realpath(src):
-                conflicts.append((src, dst))
-            elif os.path.exists(dst):
-                pairs.append((src, fileops.unique_name(dest, os.path.basename(src))))
-            else:
-                pairs.append((src, dst))
+
+        # ---- top-level collisions: the familiar Replace / Keep both / Skip ---
+        root_conflicts = [(s, d) for s, d in plan.roots if os.path.lexists(d)]
         sticky = None
-        remaining = len(conflicts)
-        for src, dst in conflicts:
+        remaining = len(root_conflicts)
+        to_replace: list[str] = []
+        for src, dst in root_conflicts:
             choice = sticky
             if choice is None:
                 dlg = ConflictDialog(src, dst, remaining, self)
@@ -2578,37 +2761,107 @@ class MainWindow(QMainWindow):
                     sticky = choice
             remaining -= 1
             if choice == ConflictDialog.SKIP:
-                continue
-            if choice == ConflictDialog.KEEP_BOTH:
-                pairs.append((src, fileops.unique_name(dest, os.path.basename(src))))
-            else:                                # replace: old one goes to trash
-                to_replace.append((src, dst))
+                self._drop_subtree(plan, dst, skip)
+            elif choice == ConflictDialog.KEEP_BOTH:
+                self._retarget(plan, dst,
+                               fileops.unique_name(dest, os.path.basename(dst)))
+            elif os.path.isdir(dst) and not os.path.islink(dst):
+                pass          # folder + Replace == merge; files handled below
+            else:
+                to_replace.append(dst)
+
         if to_replace:
             try:
-                origs = [dst for _s, dst in to_replace]
-                fileops.trash(origs)
-                replaced = self.locate_trashed(origs)
+                fileops.trash(to_replace)
+                replaced = self.locate_trashed(to_replace)
             except fileops.QuickFilesError as e:
                 QMessageBox.warning(self, APP_TITLE, f"Could not replace:\n{e}")
                 return
-            pairs.extend(to_replace)
-        if not pairs:
+
+        # ---- per-file collisions inside merged folders ----------------------
+        # This is the case the old code could not express at all: pasting a
+        # folder over one that already exists.  Explorer asks once for the whole
+        # batch, so we do too.
+        dupes = [d for k, _s, d in plan.ops
+                 if k != "dir" and d not in skip and os.path.lexists(d)]
+        if dupes:
+            mdlg = MergeConflictDialog(len(dupes), self)
+            if mdlg.exec_() != QDialog.Accepted or not mdlg.choice:
+                return
+            if mdlg.choice == ConflictDialog.SKIP:
+                skip.update(dupes)
+            elif mdlg.choice == ConflictDialog.KEEP_BOTH:
+                dupe_set = set(dupes)
+                for i, (k, s_, d) in enumerate(plan.ops):
+                    if d in dupe_set:
+                        plan.ops[i] = (k, s_, fileops.unique_name(
+                            os.path.dirname(d), os.path.basename(d)))
+            # Replace: run_op overwrites in place, nothing to prepare
+
+        todo = [o for o in plan.ops if o[2] not in skip]
+        if not todo:
+            self.status.showMessage("Nothing to copy - every item was skipped",
+                                    5000)
             return
-        dlg = QProgressDialog(("Moving" if move else "Copying") + "…", "Cancel",
-                              0, len(pairs), self)
+
+        total_files = sum(1 for k, _s, _d in todo if k != "dir")
+        verb = "Moving" if move else "Copying"
+        dlg = QProgressDialog(f"{verb}…", "Cancel", 0, 1000, self)
+        dlg.setWindowTitle(APP_TITLE)
         dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(400)
-        w = TransferWorker(pairs, move, self)
-        self._transfer = w
-        w.progress.connect(lambda i, name: (dlg.setValue(i), dlg.setLabelText(
-            f"{'Moving' if move else 'Copying'} {name}…")))
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        dlg.show()                               # explicit, so it always appears
+
+        w = TransferWorker(plan, move, skip, self)
+        w.plan.ops = todo
+        self._transfers.append(w)                # a list, not one slot: a second
+        self._transfer = w                       # copy no longer displaces the first
+        w.progress.connect(
+            lambda n, b, name: self._transfer_tick(
+                dlg, verb, n, b, name, total_files, plan.total_bytes))
         w.error.connect(lambda msg: QMessageBox.warning(self, APP_TITLE, msg))
-        w.done.connect(lambda: (dlg.setValue(len(pairs)),
+        w.done.connect(lambda: (dlg.setValue(1000), dlg.close(),
                                 self._transfer_done(w, move, replaced)))
         dlg.canceled.connect(lambda: setattr(w, "cancelled", True))
         w.start()
 
+    @staticmethod
+    def _transfer_tick(dlg, verb, files_done, bytes_done, name,
+                       total_files, total_bytes):
+        if total_bytes > 0:
+            dlg.setValue(min(1000, int(1000 * bytes_done / total_bytes)))
+        elif total_files:
+            dlg.setValue(min(1000, int(1000 * files_done / total_files)))
+        dlg.setLabelText(
+            f"{verb} {files_done:,} of {total_files:,} files\n"
+            f"{fileops.human_size(bytes_done)} of "
+            f"{fileops.human_size(total_bytes)}\n{name}")
+
+    @staticmethod
+    def _drop_subtree(plan, root_dst: str, skip: set):
+        """Skip *root_dst* and everything the plan would put underneath it."""
+        prefix = root_dst + os.sep
+        for _k, _s, d in plan.ops:
+            if d == root_dst or d.startswith(prefix):
+                skip.add(d)
+
+    @staticmethod
+    def _retarget(plan, old_dst: str, new_dst: str):
+        """Re-point one root (and its whole subtree) at a new destination."""
+        prefix = old_dst + os.sep
+        for i, (k, s, d) in enumerate(plan.ops):
+            if d == old_dst:
+                plan.ops[i] = (k, s, new_dst)
+            elif d.startswith(prefix):
+                plan.ops[i] = (k, s, os.path.join(new_dst, d[len(prefix):]))
+        for i, (s, d) in enumerate(plan.roots):
+            if d == old_dst:
+                plan.roots[i] = (s, new_dst)
+
     def _transfer_done(self, w: TransferWorker, move: bool, replaced: list):
+        if w in self._transfers:
+            self._transfers.remove(w)
         if w.completed:
             self.undo_stack.record({
                 "kind": "move" if move else "copy",
@@ -2617,6 +2870,27 @@ class MainWindow(QMainWindow):
                 "pairs": list(w.completed),
                 "replaced": replaced,
             })
+            if move:
+                # only now that the move has actually run
+                QApplication.clipboard().clear()
+        if w.errors:
+            extra = len(w.errors) - 1
+            if extra > 0:
+                QMessageBox.warning(self, APP_TITLE,
+                                    f"{len(w.errors)} items could not be "
+                                    f"{'moved' if move else 'copied'}.\n\n"
+                                    + "\n".join(w.errors[:10])
+                                    + (f"\n… and {extra - 9} more"
+                                       if extra > 9 else ""))
+        elif w.cancelled:
+            self.status.showMessage(
+                f"{'Move' if move else 'Copy'} cancelled after "
+                f"{w.files_done:,} file{'s' if w.files_done != 1 else ''}", 6000)
+        else:
+            self.status.showMessage(
+                f"{'Moved' if move else 'Copied'} {w.files_done:,} "
+                f"file{'s' if w.files_done != 1 else ''} "
+                f"({fileops.human_size(w.bytes_done)})", 6000)
         self._update_status()
 
     # ---- undo / redo -------------------------------------------------------

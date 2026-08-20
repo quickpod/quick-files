@@ -81,14 +81,90 @@ class TestPlanTransfer(unittest.TestCase):
             with self.assertRaises(fileops.QuickFilesError):
                 fileops.plan_transfer([sub], sub)
 
-    def test_collision_renamed(self):
+    def test_collision_reported_not_silently_renamed(self):
+        """A name clash is the GUI's decision, not the planner's.
+
+        The planner used to auto-rename every collision, which is why there was
+        no way to skip or replace an existing file.  It now keeps the real
+        destination and records the clash for the caller to resolve.
+        """
         with tempfile.TemporaryDirectory() as d:
             src_dir = os.path.join(d, "src"); os.makedirs(src_dir)
             src = os.path.join(src_dir, "f.txt")
             open(src, "w").close()
-            open(os.path.join(d, "f.txt"), "w").close()
-            pairs = fileops.plan_transfer([src], d)
-            self.assertEqual(pairs, [(src, os.path.join(d, "f (2).txt"))])
+            clash = os.path.join(d, "f.txt")
+            open(clash, "w").close()
+            plan = fileops.plan_transfer([src], d)
+            self.assertEqual(plan.ops, [("file", src, clash)])
+            self.assertEqual(plan.conflicts, [clash])
+
+    def test_paste_into_own_folder_copies_beside(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f.txt")
+            open(src, "w").close()
+            plan = fileops.plan_transfer([src], d)
+            self.assertEqual(plan.ops,
+                             [("file", src, os.path.join(d, "f (2).txt"))])
+            self.assertEqual(plan.conflicts, [])
+
+    def test_tree_is_expanded_with_counts_and_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            deep = os.path.join(d, "tree", "a", "b")
+            os.makedirs(deep)
+            for i, path in enumerate((os.path.join(d, "tree", "one.bin"),
+                                      os.path.join(deep, "two.bin"))):
+                with open(path, "wb") as f:
+                    f.write(b"x" * (100 * (i + 1)))
+            dest = os.path.join(d, "dest"); os.makedirs(dest)
+            plan = fileops.plan_transfer([os.path.join(d, "tree")], dest)
+            self.assertEqual(plan.files, 2)        # both files, not "1 item"
+            self.assertEqual(plan.dirs, 3)         # tree, a, b
+            self.assertEqual(plan.total_bytes, 300)
+            self.assertIn(("file", os.path.join(deep, "two.bin"),
+                           os.path.join(dest, "tree", "a", "b", "two.bin")),
+                          plan.ops)
+
+
+class TestCopyStream(unittest.TestCase):
+    def test_copies_content_and_reports_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "s.bin"); dst = os.path.join(d, "t.bin")
+            with open(src, "wb") as f:
+                f.write(b"a" * 5000)
+            seen = []
+            self.assertTrue(fileops.copy_stream(src, dst, seen.append))
+            self.assertEqual(open(dst, "rb").read(), b"a" * 5000)
+            self.assertEqual(sum(seen), 5000)
+
+    def test_cancel_removes_the_partial_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "s.bin"); dst = os.path.join(d, "t.bin")
+            with open(src, "wb") as f:
+                f.write(b"a" * 5000)
+            self.assertFalse(
+                fileops.copy_stream(src, dst, should_stop=lambda: True))
+            self.assertFalse(os.path.exists(dst))   # no truncated leftover
+
+
+class TestRunOp(unittest.TestCase):
+    def test_dir_op_merges_into_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "existing")
+            os.makedirs(target)
+            keep = os.path.join(target, "keep.txt")
+            open(keep, "w").close()
+            self.assertTrue(fileops.run_op("dir", os.path.join(d, "src"), target))
+            self.assertTrue(os.path.exists(keep))   # merge, never clobber
+
+    def test_link_is_recreated_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "real.txt")
+            open(target, "w").close()
+            link = os.path.join(d, "link"); os.symlink(target, link)
+            out = os.path.join(d, "copy")
+            self.assertTrue(fileops.run_op("link", link, out))
+            self.assertTrue(os.path.islink(out))
+            self.assertEqual(os.readlink(out), target)
 
 
 class TestTypeDescription(unittest.TestCase):
