@@ -9,6 +9,7 @@ descriptions.  The GUI calls these; it never re-implements them.
 from __future__ import annotations
 
 import os
+import collections
 import shutil
 import subprocess
 import threading
@@ -406,6 +407,64 @@ def _walk_into(plan: TransferPlan, src: str, dst: str, is_dir: bool,
 # that Cancel still feels immediate on a slow share.
 _CHUNK = 4 * 1024 * 1024
 
+class FairGate:
+    """A strictly FIFO lock, handed off directly from holder to next waiter.
+
+    threading.Lock is NOT fair.  A thread that releases and immediately
+    re-acquires -- which is exactly what a copy loop does, one turn per chunk
+    -- usually wins the race against a waiter that has not been scheduled yet.
+    Observed on a live system: with a plain Lock the ScanWorker sat in
+    futex_do_wait indefinitely while the copy ran, so the second copy's scan
+    reported "0 items found" forever.  The network was not the bottleneck by
+    then; the gate itself was.
+
+    release() therefore hands ownership straight to the head of the queue
+    instead of dropping the lock and letting the field re-contend, so a waiter
+    is guaranteed the very next turn.
+    """
+
+    __slots__ = ("_m", "_owned", "_waiters")
+
+    def __init__(self):
+        self._m = threading.Lock()
+        self._owned = False
+        self._waiters: "collections.deque" = collections.deque()
+
+    def acquire(self, timeout: Optional[float] = None) -> bool:
+        with self._m:
+            if not self._owned and not self._waiters:
+                self._owned = True
+                return True
+            ev = threading.Event()
+            self._waiters.append(ev)
+        if ev.wait(timeout):
+            return True                       # handed to us by release()
+        with self._m:
+            try:
+                self._waiters.remove(ev)
+            except ValueError:
+                # handed off in the instant we gave up: we own it after all,
+                # and dropping it here would lose the lock for everyone
+                return True
+        return False
+
+    def release(self) -> None:
+        with self._m:
+            if self._waiters:
+                self._waiters.popleft().set()  # direct handoff, no re-contest
+            else:
+                self._owned = False
+
+    # so it can stand in for a Lock in a `with` statement
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
 class _hold:
     """Hold a route gate, if there is one.  Never blocks forever."""
 
@@ -425,7 +484,7 @@ class _hold:
         return False
 
 
-_route_locks: "dict[tuple, threading.Lock]" = {}
+_route_locks: "dict[tuple, FairGate]" = {}
 _route_guard = threading.Lock()
 
 
@@ -525,7 +584,7 @@ def route_gate(src: str, dst: str) -> "Optional[threading.Lock]":
     with _route_guard:
         lock = _route_locks.get(key)
         if lock is None:
-            lock = _route_locks[key] = threading.Lock()
+            lock = _route_locks[key] = FairGate()
         return lock
 
 

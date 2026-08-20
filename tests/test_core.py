@@ -672,3 +672,80 @@ class TestScanSharesTheRoute(unittest.TestCase):
             src = self._tree(d)
             dest = os.path.join(d, "dest"); os.makedirs(dest)
             self.assertEqual(fileops.plan_transfer([src], dest).files, 20)
+
+
+class TestFairGate(unittest.TestCase):
+    """A copy looping acquire/release must not be able to starve a waiter.
+
+    This is the failure that left the second copy's scan on "0 items found":
+    with a plain threading.Lock the copy re-acquired before the waiting scan
+    was ever scheduled, and the scan sat in futex_do_wait indefinitely.
+    """
+
+    def test_waiter_gets_the_very_next_turn(self):
+        import threading as _t
+        gate = fileops.FairGate()
+        spins = {"n": 0}
+        stop = _t.Event()
+        started = _t.Event()
+
+        def barger():
+            while not stop.is_set():
+                gate.acquire()
+                spins["n"] += 1
+                started.set()
+                time.sleep(0.001)             # the "chunk"
+                gate.release()
+
+        th = _t.Thread(target=barger)
+        th.start()
+        try:
+            started.wait(5)
+            at_request = spins["n"]
+            self.assertTrue(gate.acquire(timeout=5), "waiter never got the gate")
+            got_after = spins["n"]
+            gate.release()
+        finally:
+            stop.set()
+            th.join(5)
+        # FIFO handoff: at most the in-flight turn may complete ahead of us
+        self.assertLessEqual(got_after - at_request, 2,
+                             f"starved for {got_after - at_request} turns")
+
+    def test_fifo_order_is_preserved(self):
+        import threading as _t
+        gate = fileops.FairGate()
+        order, queued = [], []
+        gate.acquire()                        # hold it so everyone queues
+
+        def waiter(tag):
+            queued.append(tag)
+            gate.acquire()
+            order.append(tag)
+            gate.release()
+
+        threads = []
+        for tag in "abc":
+            t = _t.Thread(target=waiter, args=(tag,))
+            threads.append(t)
+            t.start()
+            while tag not in queued:
+                time.sleep(0.005)
+            time.sleep(0.05)                  # let it reach the queue
+        gate.release()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(order, ["a", "b", "c"])
+
+    def test_timeout_returns_false_without_losing_the_lock(self):
+        gate = fileops.FairGate()
+        gate.acquire()
+        self.assertFalse(gate.acquire(timeout=0.05))
+        gate.release()
+        self.assertTrue(gate.acquire(timeout=1))   # still usable afterwards
+        gate.release()
+
+    def test_uncontended_acquire_is_immediate(self):
+        gate = fileops.FairGate()
+        self.assertTrue(gate.acquire(timeout=0))
+        gate.release()
