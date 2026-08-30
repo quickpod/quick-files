@@ -2639,12 +2639,31 @@ class MainWindow(QMainWindow):
         if os.path.isdir(path):
             self.navigate(path, record=True)
         else:
-            subprocess.Popen(["xdg-open", path],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._open_path(path)
+
+    _EXEC_SHAPED = ("application/vnd.appimage", "application/x-iso9660-appimage",
+                    "application/x-ms-dos-executable", "application/x-msdownload",
+                    "application/vnd.microsoft.portable-executable", "application/x-msi",
+                    "application/x-dosexec")
 
     def _open_path(self, path: str):
-        subprocess.Popen(["xdg-open", path],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 1.6.1 (field, E495 2026-08-30): under Plasma xdg-open hands a file to
+        # kde-open5, whose KIO job REFUSES every MIME type inheriting
+        # application/x-executable ("For security reasons, launching executables
+        # is not allowed in this context") -- so a double-click on an AppImage or
+        # a Windows .exe did nothing, although Quick OS configures handlers for
+        # both (the install gate / the .exe handler, which ask before running).
+        # Route those types to their configured handler through GIO instead.
+        cmd = ["xdg-open", path]
+        try:
+            from PyQt5.QtCore import QMimeDatabase
+            mt = QMimeDatabase().mimeTypeForFile(path)
+            if (mt.name() in self._EXEC_SHAPED or any(mt.inherits(m) for m in self._EXEC_SHAPED)) \
+                    and shutil.which("gio"):
+                cmd = ["gio", "open", path]
+        except Exception:
+            pass
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def open_terminal(self, cwd: str | None = None):
         cwd = cwd or self.current_dir()
@@ -3599,14 +3618,122 @@ QTabBar::tab { padding: 4px 12px; }
 """
 
 
+_PLATFORM_STYLE: str | None = None   # the style the session gave us (breeze under Plasma)
+_KDEGLOBALS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "kdeglobals")
+
+
+def _kde_scheme_groups() -> dict | None:
+    """The active KDE colour scheme as {group: {key: 'r,g,b'}} — from the inline
+    [Colors:*] groups of kdeglobals (what the Colours KCM and the Quick OS theme
+    toggle write), else from the named scheme's file. None when there is none."""
+    import configparser
+    def read(path):
+        cp = configparser.RawConfigParser(strict=False, interpolation=None)
+        cp.optionxform = str
+        try:
+            cp.read(path, encoding="utf-8")
+        except (OSError, configparser.Error):
+            return None
+        groups = {sec: dict(cp.items(sec)) for sec in cp.sections() if sec.startswith("Colors:")}
+        return groups or None, cp
+    res = read(_KDEGLOBALS)
+    if res is None:
+        return None
+    groups, cp = res
+    if groups and "Colors:Window" in groups and "Colors:View" in groups:
+        return groups
+    name = cp.get("General", "ColorScheme", fallback="") if cp.has_section("General") else ""
+    if name:
+        for base in (os.path.expanduser("~/.local/share/color-schemes"), "/usr/share/color-schemes"):
+            r = read(os.path.join(base, name + ".colors"))
+            if r and r[0] and "Colors:Window" in r[0]:
+                return r[0]
+    return None
+
+
+def _kde_palette() -> QPalette | None:
+    """Build a QPalette from the KDE colour scheme (the roles the KDE platform
+    theme derives), so the window follows the scheme whether or not a platform
+    theme plugin is loaded — and follows it LIVE (see _watch_scheme)."""
+    g = _kde_scheme_groups()
+    if not g:
+        return None
+    def col(group, key, default):
+        try:
+            r, gg, b = [int(x) for x in g[group][key].split(",")[:3]]
+            return QColor(r, gg, b)
+        except (KeyError, ValueError):
+            return QColor(default)
+    win_bg, win_fg = col("Colors:Window", "BackgroundNormal", "#f5f7fa"), col("Colors:Window", "ForegroundNormal", "#141820")
+    view_bg, view_fg = col("Colors:View", "BackgroundNormal", "#ffffff"), col("Colors:View", "ForegroundNormal", "#141820")
+    view_alt = col("Colors:View", "BackgroundAlternate", view_bg.name())
+    btn_bg, btn_fg = col("Colors:Button", "BackgroundNormal", win_bg.name()), col("Colors:Button", "ForegroundNormal", win_fg.name())
+    sel_bg, sel_fg = col("Colors:Selection", "BackgroundNormal", "#3d7bd9"), col("Colors:Selection", "ForegroundNormal", "#ffffff")
+    tip_bg, tip_fg = col("Colors:Tooltip", "BackgroundNormal", view_bg.name()), col("Colors:Tooltip", "ForegroundNormal", view_fg.name())
+    dim = col("Colors:View", "ForegroundInactive", "#7a8190")
+    link = col("Colors:View", "ForegroundLink", "#2a6fd6")
+    p = QPalette()
+    p.setColor(QPalette.Window, win_bg); p.setColor(QPalette.WindowText, win_fg)
+    p.setColor(QPalette.Base, view_bg); p.setColor(QPalette.AlternateBase, view_alt)
+    p.setColor(QPalette.Text, view_fg)
+    p.setColor(QPalette.Button, btn_bg); p.setColor(QPalette.ButtonText, btn_fg)
+    p.setColor(QPalette.Highlight, sel_bg); p.setColor(QPalette.HighlightedText, sel_fg)
+    p.setColor(QPalette.ToolTipBase, tip_bg); p.setColor(QPalette.ToolTipText, tip_fg)
+    p.setColor(QPalette.PlaceholderText, dim); p.setColor(QPalette.Link, link)
+    # derived shades the way Qt/KDE do them: Fusion-style light/mid/dark from the window colour
+    p.setColor(QPalette.Light, win_bg.lighter(150 if win_bg.lightness() < 128 else 110))
+    p.setColor(QPalette.Midlight, win_bg.lighter(125 if win_bg.lightness() < 128 else 105))
+    p.setColor(QPalette.Mid, win_bg.darker(130) if win_bg.lightness() >= 128 else win_bg.lighter(130))
+    p.setColor(QPalette.Dark, win_bg.darker(160) if win_bg.lightness() >= 128 else win_bg.lighter(160))
+    p.setColor(QPalette.Shadow, QColor(0, 0, 0))
+    for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
+        p.setColor(QPalette.Disabled, role, dim)
+    return p
+
+
 def apply_theme(app: QApplication, mode: str):
-    """system = leave the platform theme alone; light/dark = neutral Fusion."""
+    """system = follow the KDE colour scheme (live); light/dark = neutral Fusion.
+
+    1.6.1 (field, E495 2026-08-29: Quick Files showed DARK components in LIGHT
+    mode, once): in "system" mode the palette used to be pinned at launch with
+    app.setPalette(style().standardPalette()) — an EXPLICIT application palette,
+    which makes Qt ignore every later platform-theme palette change. A Quick OS
+    light/dark toggle while the window was open therefore re-coloured only what
+    re-reads the palette and left the rest on the old scheme. Now the scheme is
+    read from kdeglobals, applied, and re-applied whenever kdeglobals changes."""
+    global _PLATFORM_STYLE
+    if _PLATFORM_STYLE is None:
+        _PLATFORM_STYLE = app.style().objectName() or "Fusion"
     if mode in ("light", "dark"):
         app.setStyle("Fusion")
         app.setPalette(_neutral_palette(mode == "dark"))
     else:
-        app.setPalette(app.style().standardPalette())
+        if app.style().objectName().lower() != _PLATFORM_STYLE.lower():
+            app.setStyle(_PLATFORM_STYLE)
+        pal = _kde_palette()
+        app.setPalette(pal if pal is not None else app.style().standardPalette())
     app.setStyleSheet(_QSS)
+
+
+def _watch_scheme(app: QApplication, on_change):
+    """Re-apply the system palette when kdeglobals changes (KConfig writes it
+    atomically via rename, so watch the directory and re-arm the file)."""
+    from PyQt5.QtCore import QFileSystemWatcher
+    w = QFileSystemWatcher(app)
+    d = os.path.dirname(_KDEGLOBALS)
+    if os.path.isdir(d):
+        w.addPath(d)
+    if os.path.exists(_KDEGLOBALS):
+        w.addPath(_KDEGLOBALS)
+    timer = QTimer(app); timer.setSingleShot(True); timer.setInterval(300)
+    def rearm(*_):
+        if os.path.exists(_KDEGLOBALS) and _KDEGLOBALS not in w.files():
+            w.addPath(_KDEGLOBALS)
+        timer.start()
+    timer.timeout.connect(on_change)
+    w.directoryChanged.connect(rearm); w.fileChanged.connect(rearm)
+    app._quickfiles_scheme_watch = w
+    return w
 
 
 # ---------------------------------------------------------------------------
@@ -3631,6 +3758,11 @@ def main() -> int:
         app.setWindowIcon(icon)
     apply_theme(app, guiconfig.load().get("theme", "system"))
     win = MainWindow()
+    def _scheme_changed():
+        if guiconfig.load().get("theme", "system") == "system":
+            apply_theme(app, "system")
+            win._retint_glyphs(); win._fill_sidebar()
+    _watch_scheme(app, _scheme_changed)
     # open a directory passed on the command line (the OS's inode/directory
     # handler invokes us as `quickopen-quick-files %f`)
     for arg in sys.argv[1:]:
